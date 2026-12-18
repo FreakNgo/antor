@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Antor – a small, private browser for Windows</title>
+<meta name="description" content="Antor is a lightweight, private web browser for Windows built on the WebView2 engine. Blocks ads and trackers by default, no accounts, no telemetry. Free and open source (MIT).">
+<meta name="color-scheme" content="dark light">
+<meta property="og:title" content="Antor – a small, private browser for Windows">
+<meta property="og:description" content="Blocks ads and trackers by default. No accounts, no telemetry. Free and open source.">
+<meta property="og:type" content="website">
+<meta property="og:image" content="screenshots/home.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%234f8cff'/%3E%3Cpath d='M32 13 15 51h8.5l3.4-8.4h10.2l3.4 8.4H49L32 13Zm-3.2 22L32 26.6l3.2 8.4h-6.4Z' fill='%23fff'/%3E%3C/svg%3E">
+<script>document.documentElement.classList.add("js")</script>
+<style>
+:root{
+  --bg:#0f1012; --surface:#17181b; --line:#26282d; --text:#ececee; --muted:#9a9ca4; --accent:#4f8cff; --accent-ink:#fff;
+  --max:1080px;
+}
+@media (prefers-color-scheme:light){
+  :root{--bg:#fafaf9; --surface:#f1f1ef; --line:#e1e1de; --text:#17181b; --muted:#62646b; --accent:#2f6df0}
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--text);line-height:1.65;-webkit-font-smoothing:antialiased}
+a{color:inherit}
+img{max-width:100%;display:block;height:auto}
+.wrap{width:min(var(--max),90%);margin:0 auto}
+code,kbd{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace}
+
+header.top{position:sticky;top:0;z-index:20;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--bg) 90%,transparent);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);transition:box-shadow .3s,border-color .3s}
+header.top.scrolled{box-shadow:0 6px 20px -12px rgba(0,0,0,.45)}
+#prog{position:fixed;top:0;left:0;right:0;height:2px;background:var(--accent);transform:scaleX(0);transform-origin:0 50%;z-index:30}
+.bar{display:flex;align-items:center;justify-content:space-between;height:64px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:1.1rem;text-decoration:none}
+.brand svg{width:26px;height:26px}
+.bar nav{display:flex;align-items:center;gap:26px;font-size:.93rem;color:var(--muted)}
+.bar nav a{text-decoration:none}
+.bar nav a:hover{color:var(--text)}
+
+.btn{display:inline-flex;align-items:center;gap:9px;font:inherit;font-weight:600;font-size:.96rem;padding:11px 20px;border-radius:8px;text-decoration:none;border:1px solid transparent;cursor:pointer}
+.btn svg{width:17px;height:17px;flex:none}
+.btn.primary{background:var(--accent);color:var(--accent-ink)}
+.btn.primary:hover{filter:brightness(1.1)}
+.btn.line{border-color:var(--line);background:transparent}
+.btn.line:hover{background:var(--surface)}
+.btn.sm{padding:8px 14px;font-size:.88rem}
+
+.hero{padding:88px 0 56px}
+.hero h1{font-size:clamp(2.2rem,5.4vw,3.8rem);line-height:1.1;letter-spacing:-.03em;font-weight:700;max-width:16ch}
+.hero p.lead{margin-top:22px;max-width:56ch;color:var(--muted);font-size:1.12rem}
+.actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:32px}
+.note{margin-top:16px;font-size:.86rem;color:var(--muted)}
+.hero-shot{margin-top:56px;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--surface)}
+
+section{padding:72px 0;border-top:1px solid var(--line)}
+section h2{font-size:clamp(1.6rem,3.4vw,2.2rem);line-height:1.2;letter-spacing:-.02em;font-weight:700}
+section .intro{margin-top:12px;color:var(--muted);max-width:60ch}
+
+.list{margin-top:44px;display:grid;grid-template-columns:repeat(2,1fr);gap:0 56px}
+.item{padding:22px 0;border-top:1px solid var(--line)}
+.item h3{font-size:1.05rem;font-weight:650;margin-bottom:6px}
+.item p{color:var(--muted);font-size:.97rem}
+
+.split{display:grid;grid-template-columns:1fr 1.1fr;gap:56px;align-items:center}
+.split.flip{grid-template-columns:1.1fr 1fr}
+.split.flip .text{order:2}
+.split img{border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+.split img.narrow{max-width:290px;margin:0 auto}
+.text ul{margin-top:20px;padding-left:1.1em;color:var(--muted)}
+.text li{margin-top:7px}
+
+.facts{margin-top:30px;display:grid;grid-template-columns:repeat(2,1fr);gap:12px 40px;max-width:520px}
+.facts div{padding:12px 0;border-top:1px solid var(--line);font-weight:600}
+.facts span{display:block;font-weight:400;color:var(--muted);font-size:.9rem}
+
+.keys{margin-top:36px;display:grid;grid-template-columns:repeat(3,1fr);gap:0 40px}
+.key{display:flex;justify-content:space-between;gap:14px;padding:13px 0;border-top:1px solid var(--line);font-size:.95rem}
+kbd{font-size:.8rem;background:var(--surface);border:1px solid var(--line);border-radius:5px;padding:2px 8px;white-space:nowrap}
+
+.dl-box{border:1px solid var(--line);border-radius:12px;background:var(--surface);padding:44px;display:flex;justify-content:space-between;align-items:center;gap:30px;flex-wrap:wrap}
+.dl-box p{color:var(--muted);margin-top:8px;max-width:50ch}
+.verify{margin-top:20px;font-size:.88rem;color:var(--muted)}
+.verify code{background:var(--bg);border:1px solid var(--line);border-radius:5px;padding:2px 7px;font-size:.82rem}
+
+.faq{margin-top:34px;max-width:760px}
+details{border-top:1px solid var(--line);padding:18px 0}
+details:last-child{border-bottom:1px solid var(--line)}
+summary{cursor:pointer;font-weight:600;list-style:none;display:flex;justify-content:space-between;gap:16px}
+summary::-webkit-details-marker{display:none}
+summary::after{content:"+";color:var(--muted);font-weight:400}
+details[open] summary::after{content:"–"}
+details p{margin-top:10px;color:var(--muted);font-size:.97rem}
+details a{color:var(--accent)}
+
+footer{border-top:1px solid var(--line);padding:40px 0 56px;color:var(--muted);font-size:.9rem}
+.foot{display:flex;justify-content:space-between;flex-wrap:wrap;gap:30px}
+.foot nav{display:flex;gap:24px;flex-wrap:wrap}
+.foot a{text-decoration:none}.foot a:hover{color:var(--text)}
+.fine{margin-top:22px;font-size:.8rem}
+
+
+/* ---------- motion ---------- */
+section{scroll-margin-top:64px}
+.bar nav a:not(.btn){position:relative;transition:color .2s}
+.bar nav a:not(.btn)::after{content:"";position:absolute;left:0;right:0;bottom:-6px;height:2px;background:var(--accent);transform:scaleX(0);transform-origin:0 50%;transition:transform .3s ease}
+.bar nav a:not(.btn):hover::after,.bar nav a.active::after{transform:scaleX(1)}
+.bar nav a.active{color:var(--text)}
+
+.btn{transition:transform .18s ease,filter .18s ease,background-color .18s ease,border-color .18s ease}
+.btn:hover{transform:translateY(-2px)}
+.btn:active{transform:translateY(0) scale(.98)}
+.btn.primary svg{transition:transform .25s ease}
+.btn.primary:hover svg{transform:scale(1.15)}
+
+@keyframes rise{from{opacity:0;transform:translateY(22px)}to{opacity:1;transform:none}}
+@keyframes pop{from{opacity:0;transform:translateY(34px) scale(.97)}to{opacity:1;transform:none}}
+.hero h1{animation:rise .8s cubic-bezier(.2,.7,.2,1) both}
+.hero p.lead{animation:rise .8s .12s cubic-bezier(.2,.7,.2,1) both}
+.hero .actions{animation:rise .8s .24s cubic-bezier(.2,.7,.2,1) both}
+.hero .note{animation:rise .8s .34s cubic-bezier(.2,.7,.2,1) both}
+.hero-shot{animation:pop 1s .45s cubic-bezier(.2,.7,.2,1) both;transition:transform .5s cubic-bezier(.2,.7,.2,1),box-shadow .5s}
+.hero-shot:hover{transform:translateY(-6px);box-shadow:0 30px 60px -30px rgba(0,0,0,.55)}
+
+.js .rv{opacity:0;transform:translateY(26px);transition:opacity .7s ease,transform .7s cubic-bezier(.2,.7,.2,1);transition-delay:var(--d,0s)}
+.js .rv.in{opacity:1;transform:none}
+.js img.rv{transform:translateY(30px) scale(.97)}
+.js img.rv.in{transform:none}
+.split img{transition:opacity .7s ease,transform .5s cubic-bezier(.2,.7,.2,1),box-shadow .5s}
+.split img.in:hover{transform:translateY(-6px);box-shadow:0 30px 60px -30px rgba(0,0,0,.55)}
+
+.item{position:relative;border-top:0}
+.item::before{content:"";position:absolute;left:0;right:0;top:0;height:1px;background:var(--line)}
+.item::after{content:"";position:absolute;left:0;top:0;height:1px;width:100%;background:var(--accent);transform:scaleX(0);transform-origin:0 50%;transition:transform .45s ease}
+.item:hover::after{transform:scaleX(1)}
+.item h3{transition:transform .3s ease}
+.item:hover h3{transform:translateX(4px)}
+.key{transition:background-color .2s,padding .2s}
+.key:hover{background:var(--surface);padding-left:10px;padding-right:10px}
+.facts div{transition:border-color .25s,transform .25s}
+.facts div:hover{border-color:var(--accent);transform:translateY(-3px)}
+.dl-box{transition:border-color .3s,transform .4s cubic-bezier(.2,.7,.2,1)}
+.dl-box:hover{border-color:var(--accent);transform:translateY(-3px)}
+summary{transition:color .2s}
+summary:hover{color:var(--accent)}
+summary::after{transition:transform .3s ease}
+details[open] summary::after{content:"+";transform:rotate(45deg)}
+details[open] p{animation:rise .4s ease both}
+.foot a{transition:color .2s}
+.foot nav a{position:relative}
+
+@media(max-width:820px){
+  .bar nav a:not(.btn){display:none}
+  .list,.keys{grid-template-columns:1fr}
+  .split,.split.flip{grid-template-columns:1fr;gap:32px}
+  .split.flip .text{order:0}
+  .hero{padding-top:56px}
+  section{padding:56px 0}
+  .dl-box{padding:28px}
+}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}.js .rv{opacity:1;transform:none}html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<div id="prog"></div>
+
+<header class="top">
+  <div class="wrap bar">
+    <a href="#" class="brand" aria-label="Antor">
+      <svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#4f8cff"/><path d="M32 13 15 51h8.5l3.4-8.4h10.2l3.4 8.4H49L32 13Zm-3.2 22L32 26.6l3.2 8.4h-6.4Z" fill="#fff"/></svg>
+      Antor
+    </a>
+    <nav>
+      <a href="#features">Features</a>
+      <a href="#privacy">Privacy</a>
+      <a href="#faq">FAQ</a>
+      <a href="https://github.com/FreakNgo/antor" target="_blank" rel="noopener">GitHub</a>
+      <a class="btn primary sm" href="https://github.com/FreakNgo/antor/releases/latest/download/Antor-Setup.exe">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.5 10.5 4.4v7.1H3V5.5Zm8.5-1.2L21 3v8.5h-9.5V4.3ZM3 12.5h7.5v7.1L3 18.5v-6Zm8.5 0H21V21l-9.5-1.3v-7.2Z"/></svg>
+        Download for Windows
+      </a>
+    </nav>
+  </div>
+</header>
+
+<main>
+<div class="hero">
+  <div class="wrap">
+    <h1>A small, private browser for Windows.</h1>
+    <p class="lead">Antor runs on the Microsoft Edge engine, so websites work the way you expect. It blocks ads and trackers by default, puts idle tabs to sleep to save memory, and keeps everything on your PC.</p>
+    <div class="actions">
+      <a class="btn primary" id="dlbtn" href="https://github.com/FreakNgo/antor/releases/latest/download/Antor-Setup.exe">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.5 10.5 4.4v7.1H3V5.5Zm8.5-1.2L21 3v8.5h-9.5V4.3ZM3 12.5h7.5v7.1L3 18.5v-6Zm8.5 0H21V21l-9.5-1.3v-7.2Z"/></svg>
+        <span id="dltext">Download for Windows</span>
+      </a>
+      <a class="btn line" href="https://github.com/FreakNgo/antor" target="_blank" rel="noopener">View source</a>
+    </div>
+    <p class="note">Free, open source (MIT). Windows 10 and 11, 64-bit.</p>
+    <img class="hero-shot" src="screenshots/home.png" alt="Antor’s new tab page with clock, weather and search" width="1179" height="751">
+  </div>
+</div>
+
+<section id="features">
+  <div class="wrap">
+    <h2>What’s in it</h2>
+    <p class="intro">A native Windows program around the Edge engine. The browser itself stays small; the web pages do the heavy work.</p>
+    <div class="list">
+      <div class="item"><h3>Ad and tracker blocking</h3><p>On by default. Also blocks pop-ups, hides cookie banners and video ad boxes. Turn it off for a single site with one click.</p></div>
+      <div class="item"><h3>Lower memory use</h3><p>Idle tabs unload after a time you choose. A minimised window gives its memory back. Low RAM mode is on by default for PCs with 6 GB or less.</p></div>
+      <div class="item"><h3>Incognito</h3><p>A separate window using WebView2’s InPrivate mode. History, cookies and site data are not saved.</p></div>
+      <div class="item"><h3>Bookmarks and history</h3><p>Import bookmarks from Chrome, Edge, Brave or Firefox. History is searchable, and can be turned off.</p></div>
+      <div class="item"><h3>Downloads</h3><p>Progress, speed and time left, with pause, resume and cancel.</p></div>
+      <div class="item"><h3>Themes and layout</h3><p>Minimal or Zen Forest, an accent colour, and the tab bar on the side or at the top.</p></div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap split">
+    <div class="text">
+      <h2>Shields you can see and control</h2>
+      <p class="intro">One settings page for blocking, with a counter of what was stopped.</p>
+      <ul>
+        <li>Block list built in, no extension needed</li>
+        <li>YouTube ads handled without breaking playback</li>
+        <li>Per-site exceptions, easy to review</li>
+      </ul>
+    </div>
+    <img src="screenshots/shields.png" alt="Antor’s Shields and privacy settings page" loading="lazy" width="1041" height="821">
+  </div>
+</section>
+
+<section>
+  <div class="wrap split flip">
+    <div class="text">
+      <h2>A new tab page you can set up</h2>
+      <p class="intro">Choose a mood and a wallpaper, add your name and city, and pick your search engine: Google, DuckDuckGo, Bing or Brave.</p>
+      <ul>
+        <li>Eight built-in wallpapers</li>
+        <li>Clock, weather and search on every new tab</li>
+        <li>Forest, Night, Autumn and Mist moods</li>
+      </ul>
+    </div>
+    <img class="narrow" src="screenshots/wallpapers.png" alt="Antor’s wallpaper picker" loading="lazy" width="298" height="536">
+  </div>
+</section>
+
+<section id="privacy">
+  <div class="wrap">
+    <h2>Privacy</h2>
+    <p class="intro">Antor has no accounts, no telemetry and no analytics. Settings, bookmarks and history are stored in <code>%LOCALAPPDATA%\Antor</code> on your PC. The only request the app makes by itself is the weather lookup for the city you typed.</p>
+    <div class="facts">
+      <div>No accounts<span>Nothing to sign up for</span></div>
+      <div>No telemetry<span>Nothing sent to the developer</span></div>
+      <div>Open source<span>Read every line on GitHub</span></div>
+      <div>Public builds<span>Made by GitHub Actions, with checksums</span></div>
+    </div>
+  </div>
+</section>
+
+<section id="shortcuts">
+  <div class="wrap">
+    <h2>Keyboard shortcuts</h2>
+    <div class="keys">
+      <div class="key">New tab <kbd>Ctrl+T</kbd></div>
+      <div class="key">Close tab <kbd>Ctrl+W</kbd></div>
+      <div class="key">Reopen closed tab <kbd>Ctrl+Shift+T</kbd></div>
+      <div class="key">Incognito window <kbd>Ctrl+Shift+N</kbd></div>
+      <div class="key">Address bar <kbd>Ctrl+L</kbd></div>
+      <div class="key">Bookmark this page <kbd>Ctrl+D</kbd></div>
+      <div class="key">History <kbd>Ctrl+H</kbd></div>
+      <div class="key">Downloads <kbd>Ctrl+J</kbd></div>
+      <div class="key">Screenshot <kbd>Ctrl+Shift+S</kbd></div>
+    </div>
+  </div>
+</section>
+
+<section id="download">
+  <div class="wrap">
+    <div class="dl-box">
+      <div>
+        <h2>Download Antor</h2>
+        <p>The installer needs no administrator password and keeps your data when you update. Requires the Microsoft Edge WebView2 Runtime, which is already on almost every Windows PC.</p>
+      </div>
+      <div class="actions" style="margin:0">
+        <a class="btn primary" href="https://github.com/FreakNgo/antor/releases/latest/download/Antor-Setup.exe">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.5 10.5 4.4v7.1H3V5.5Zm8.5-1.2L21 3v8.5h-9.5V4.3ZM3 12.5h7.5v7.1L3 18.5v-6Zm8.5 0H21V21l-9.5-1.3v-7.2Z"/></svg>
+          Download for Windows
+        </a>
+        <a class="btn line" href="https://github.com/FreakNgo/antor/releases" target="_blank" rel="noopener">All releases</a>
+      </div>
+    </div>
+    <p class="verify">To check your download, run <code>Get-FileHash .\Antor-Setup.exe -Algorithm SHA256</code> in PowerShell and compare it with <code>SHA256SUMS.txt</code> on the release page.</p>
+  </div>
+</section>
+
+<section id="faq">
+  <div class="wrap">
+    <h2>Questions</h2>
+    <div class="faq">
+      <details><summary>Windows shows “Windows protected your PC”. Is it safe?</summary><p>New apps without an established reputation trigger SmartScreen. Click <b>More info</b>, then <b>Run anyway</b>. Antor is open source, and every release is built from the public code by GitHub Actions with a SHA-256 checksum. Free code signing through the SignPath Foundation has been applied for.</p></details>
+      <details><summary>Which engine does it use?</summary><p>The Microsoft Edge WebView2 engine (Chromium), so websites behave as they do in Edge and Chrome. The browser around it is a small native C program.</p></details>
+      <details><summary>Does it collect any data?</summary><p>No. See the <a href="https://github.com/FreakNgo/antor/blob/main/PRIVACY.md" target="_blank" rel="noopener">privacy notes</a>.</p></details>
+      <details><summary>How do I update or uninstall?</summary><p>To update, run the newer setup file over the old one. It keeps your data. There is no automatic update yet. To uninstall, use Windows Settings, then Apps, and choose Antor.</p></details>
+      <details><summary>Can I contribute?</summary><p>Yes. The code is MIT licensed on <a href="https://github.com/FreakNgo/antor" target="_blank" rel="noopener">GitHub</a>. Issues and pull requests are welcome.</p></details>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="foot">
+      <div><b style="color:var(--text)">Antor</b><br>A small, private browser for Windows.</div>
+      <nav>
+        <a href="https://github.com/FreakNgo/antor" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/FreakNgo/antor/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/FreakNgo/antor/issues" target="_blank" rel="noopener">Report a bug</a>
+        <a href="https://github.com/FreakNgo/antor/blob/main/PRIVACY.md" target="_blank" rel="noopener">Privacy</a>
+        <a href="https://github.com/FreakNgo/antor/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
+        <a href="https://github.com/FreakNgo/antor/blob/main/LICENSE" target="_blank" rel="noopener">MIT licence</a>
+      </nav>
+    </div>
+    <p class="fine">© 2026 FreakNgo. Antor is not affiliated with Microsoft, Google or any other browser vendor. Weather data by Open-Meteo.</p>
+  </div>
+</footer>
+
+<script>
+(function(){
+  var header=document.querySelector('header.top'),prog=document.getElementById('prog');
+  function onScroll(){
+    var y=window.scrollY,h=document.documentElement.scrollHeight-window.innerHeight;
+    header.classList.toggle('scrolled',y>8);
+    prog.style.transform='scaleX('+(h>0?Math.min(y/h,1):0)+')';
+  }
+  onScroll();window.addEventListener('scroll',onScroll,{passive:true});
+
+  // scroll reveal, with a small stagger between siblings
+  var sel='section h2,section .intro,.item,.split .text,.split img,.facts div,.key,.dl-box,.verify,details';
+  var els=[].slice.call(document.querySelectorAll(sel));
+  els.forEach(function(el){
+    var sibs=[].slice.call(el.parentNode.children).filter(function(c){return c.matches(sel)});
+    var i=sibs.indexOf(el);
+    el.style.setProperty('--d',(Math.min(i,5)*0.08)+'s');
+    el.classList.add('rv');
+  });
+  if('IntersectionObserver' in window){
+    var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}})},{threshold:.12,rootMargin:'0px 0px -40px 0px'});
+    els.forEach(function(el){io.observe(el)});
+  }else{els.forEach(function(el){el.classList.add('in')})}
+
+  // highlight the nav link of the section on screen
+  var links={};[].forEach.call(document.querySelectorAll('.bar nav a[href^="#"]'),function(a){links[a.getAttribute('href').slice(1)]=a});
+  if('IntersectionObserver' in window){
+    var so=new IntersectionObserver(function(es){es.forEach(function(e){
+      var a=links[e.target.id];if(!a)return;
+      if(e.isIntersecting){Object.keys(links).forEach(function(k){links[k].classList.remove('active')});a.classList.add('active')}
+    })},{rootMargin:'-45% 0px -50% 0px'});
+    Object.keys(links).forEach(function(id){var t=document.getElementById(id);if(t)so.observe(t)});
+  }
+
+  // show the latest version number on the download button (skipped silently if GitHub can't be reached)
+  try{
+    fetch('https://api.github.com/repos/FreakNgo/antor/releases/latest')
+      .then(function(r){return r.ok?r.json():null})
+      .then(function(d){if(d&&d.tag_name){document.getElementById('dltext').textContent='Download for Windows ('+d.tag_name+')'}})
+      .catch(function(){});
+  }catch(e){}
+})();
+</script>
+</body>
+</html>
