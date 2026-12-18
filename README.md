@@ -7,6 +7,7 @@ A fast, lightweight, private web browser for Windows. Native C (Win32) shell on 
 ![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-informational)
 
 **[Download the latest release](https://github.com/FreakNgo/antor/releases/latest)**
+**[Website](https://antor-site.vercel.app)**
 
 ## Screenshots
 | New tab page | Shields and privacy |
