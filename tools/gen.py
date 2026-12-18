@@ -1,18 +1,7 @@
-"""Build helpers: interface IDs, hashed blocklist and app icon.
-  gen.py iids <WebView2.h> <out.c>
+"""Build helpers: hashed blocklist and app icon.
   gen.py blocklist <hosts> <extra.txt> <out.bin>
   gen.py icon <out.ico>"""
-import re, struct, sys
-
-def iids(header, out):
-    src = open(header, encoding="utf-8", errors="replace").read()
-    pairs = re.findall(r'MIDL_INTERFACE\("([0-9a-fA-F-]{36})"\)\s+(\w+)', src)
-    with open(out, "w") as f:
-        f.write("/* generated from WebView2.h */\n#include <windows.h>\n")
-        for u, name in pairs:
-            p = u.split("-"); tail = p[3] + p[4]
-            b = ",".join("0x" + tail[i:i+2] for i in range(0, 16, 2))
-            f.write(f"const IID IID_{name} = {{0x{p[0]},0x{p[1]},0x{p[2]},{{{b}}}}};\n")
+import sys
 
 def fnv(s):
     h = 0xcbf29ce484222325
@@ -30,9 +19,14 @@ def blocklist(hosts, extra, out):
         line = line.strip().lower()
         if line and not line.startswith("#"):
             names.add(line)
-    hs = sorted({fnv(n) for n in names})
-    open(out, "wb").write(struct.pack("<%dQ" % len(hs), *hs))
-    print(f"blocklist: {len(hs)} domains, {len(hs)*8//1024} KB")
+    # the browser checks every parent domain too, so a listed parent covers its subdomains
+    def covered(n):
+        parts = n.split(".")
+        return any(".".join(parts[i:]) in names for i in range(1, len(parts) - 1))
+    keep = [n for n in names if not covered(n)]
+    hs = sorted({fnv(n) >> 24 for n in keep})       # 40 bits per entry is plenty
+    open(out, "wb").write(b"".join(h.to_bytes(5, "big") for h in hs))
+    print(f"blocklist: {len(names)} domains as {len(hs)} entries, {len(hs)*5//1024} KB")
 
 def icon(out):
     from PIL import Image, ImageDraw
@@ -46,4 +40,4 @@ def icon(out):
     im.alpha_composite(ring)
     im.resize((256, 256), Image.LANCZOS).save(out, sizes=[(s, s) for s in (16, 24, 32, 48, 64, 256)])
 
-{"iids": iids, "blocklist": blocklist, "icon": icon}[sys.argv[1]](*sys.argv[2:])
+{"blocklist": blocklist, "icon": icon}[sys.argv[1]](*sys.argv[2:])

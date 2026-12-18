@@ -12,13 +12,17 @@
 #include <shlwapi.h>
 #include <shellapi.h>
 #include <commctrl.h>
+#include <commdlg.h>
+#include <tlhelp32.h>
 #include <dwmapi.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
 #include <math.h>
+#include <time.h>
 #include <WebView2.h>   /* from src/, as a system header to keep its warnings quiet */
+#include "shared.h"
 
 /* ------------------------------------------------------------------ GDI+ (flat API) */
 typedef struct { UINT32 ver; void *cb; BOOL noThread, noCodecs; } GpStartup;
@@ -50,11 +54,13 @@ int WINAPI GdipDrawImageRect(GpGraphics *, GpImage *, float, float, float, float
 int WINAPI GdipDisposeImage(GpImage *);
 
 /* ------------------------------------------------------------------ state */
-#define APP_NAME L"Antify Browser"
 #define HOME_URL L"https://home.antify/"
+#define INCOGNITO_URL HOME_URL L"?page=incognito"
 #define MAX_TABS 32
 #define URL_MAX 4096
 #define WM_APP_CMD (WM_APP + 1)
+#define WM_APP_SAVEAS (WM_APP + 20)
+#define WM_APP_SHOT (WM_APP + 21)
 
 typedef struct {
     unsigned id;
@@ -73,6 +79,9 @@ typedef struct {
     int nhits;
     wchar_t script[64];      /* id of the injected youtube.js */
     int scriptAsked, waiting;
+    int asleep;                /* no web view yet: loaded when the tab is opened */
+    int keep;                  /* never unload: pop-up pairs and tabs that downloaded */
+    uint64_t logged;           /* address already written to history */
 } Tab;
 
 static HINSTANCE g_inst;
@@ -94,20 +103,29 @@ static DWORD g_panelClosedAt;
 static HFONT g_title, g_big, g_body, g_bodyBold;
 static unsigned long long g_total;
 static wchar_t g_name[64], g_city[64], g_allow[4096];
-static wchar_t g_dir[MAX_PATH], g_ini[MAX_PATH], g_marks[MAX_PATH], g_start[URL_MAX];
+static wchar_t g_dir[MAX_PATH], g_ini[MAX_PATH], g_marks[MAX_PATH], g_hist[MAX_PATH], g_sess[MAX_PATH], g_start[URL_MAX];
+static int g_bar = 1, g_keepHist = 1, g_restore, g_saverMin = 15, g_lowRam, g_askSave = 1, g_autofill = 1, g_cookies = 1, g_search, g_lastClosed;
+static int g_incog;            /* this process is the private window: nothing about it is saved */
+#define CLOSED_MAX 12
+static wchar_t *g_closed[CLOSED_MAX];
+static int g_closedN;
 static int g_full;
 static WINDOWPLACEMENT g_place = { sizeof(WINDOWPLACEMENT) };
-static const uint64_t *g_block;
+static const unsigned char *g_block;   /* sorted 5-byte hashes */
 static size_t g_blockN;
 
 enum { BT_NONE, BT_BACK, BT_FWD, BT_RELOAD, BT_NEW, BT_SHIELD, BT_STAR, BT_THEME, BT_MENU,
-       BT_MIN, BT_MAX, BT_CLOSE, BT_HOME, BT_CUSTOM, BT_TAB = 100, BT_TABX = 200 };
+       BT_MIN, BT_MAX, BT_CLOSE, BT_HOME, BT_CUSTOM, BT_MORE, BT_INCOG, BT_TAB = 100, BT_TABX = 200, BT_MARK0 = 1000 };
+#define IS_TAB(id) ((id) >= BT_TAB && (id) < BT_TAB + MAX_TABS)
+#define IS_TABX(id) ((id) >= BT_TABX && (id) < BT_TABX + MAX_TABS)
 enum { M_SETUP, M_MIN, M_SIDE, M_TOP };
 enum { CMD_NEW = 1000, CMD_CLOSE, CMD_NEXT, CMD_PREV, CMD_FOCUSURL, CMD_RELOAD, CMD_BACK, CMD_FWD,
-       CMD_FULL, CMD_THEME, CMD_CHOOSER, CMD_BLOCKER, CMD_PAUSE, CMD_MARK, CMD_DOWNLOADS, CMD_ABOUT,
-       CMD_EXIT, CMD_HOME, CMD_CUSTOMISE, CMD_TOPTABS, CMD_MARKS = 2000 };
+       CMD_FULL, CMD_THEME, CMD_PAUSE, CMD_MARK, CMD_DOWNLOADS, CMD_ABOUT,
+       CMD_EXIT, CMD_HOME, CMD_CUSTOMISE, CMD_TOPTABS, CMD_REOPEN, CMD_BAR, CMD_MANAGE, CMD_HISTORY, CMD_CLEAR,
+       CMD_INCOGNITO, CMD_SETTINGS, CMD_SHOT, CMD_DUP, CMD_OTHERS, CMD_MARKS = 2000 };
+#define MENU_MARKS 40
 typedef struct { int id; RECT r; } Btn;
-static Btn g_btn[96];
+static Btn g_btn[192];
 static int g_btnN, g_hot, g_down;
 static RECT g_pill, g_content;
 
@@ -118,6 +136,10 @@ static void switch_tab(int i);
 static void close_tab(int i);
 static void command(int cmd);
 static void panel_refresh(void);
+static void sync_scripts(void);
+static void apply_autofill(Tab *t);
+static void browser_memory(unsigned *mb, unsigned *procs);
+static void apply_tracking(Tab *t);
 
 static int S(int v) { return MulDiv(v, (int)g_dpi, 96); }
 static int mode(void) { return g_theme < 0 ? M_SETUP : g_theme == 0 ? M_MIN : g_ztabs ? M_TOP : M_SIDE; }
@@ -128,22 +150,45 @@ static int is_home(const wchar_t *u) { return !wcsncmp(u, HOME_URL, wcslen(HOME_
 static void copy(wchar_t *d, const wchar_t *s, size_t n) { if (!n) return; wcsncpy(d, s ? s : L"", n - 1); d[n - 1] = 0; }
 
 /* ------------------------------------------------------------------ settings */
-static void ini_set(const wchar_t *k, const wchar_t *v) { WritePrivateProfileStringW(L"app", k, v, g_ini); }
+static void ini_set(const wchar_t *k, const wchar_t *v) { if (!g_incog) WritePrivateProfileStringW(L"app", k, v, g_ini); }
 static void ini_int(const wchar_t *k, unsigned long long v) { wchar_t b[32]; swprintf(b, 32, L"%llu", v); ini_set(k, b); }
 
-static void load_settings(void) {
+/* 6 GB of memory or less */
+static int small_pc(void) {
+    MEMORYSTATUSEX m = { sizeof m };
+    return GlobalMemoryStatusEx(&m) && m.ullTotalPhys <= 6656ULL * 1024 * 1024;
+}
+
+static void load_paths(void) {
     PWSTR base = NULL;
     if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL, &base))) {
         swprintf(g_dir, MAX_PATH, L"%ls\\AntifyBrowser", base);
         CoTaskMemFree(base);
     } else copy(g_dir, L".\\AntifyBrowser", MAX_PATH);
-    CreateDirectoryW(g_dir, NULL);
     swprintf(g_ini, MAX_PATH, L"%ls\\settings.ini", g_dir);
     swprintf(g_marks, MAX_PATH, L"%ls\\bookmarks.txt", g_dir);
+    swprintf(g_hist, MAX_PATH, L"%ls\\history.txt", g_dir);
+    swprintf(g_sess, MAX_PATH, L"%ls\\session.txt", g_dir);
+}
+static void load_settings(void) {
+    load_paths();
+    CreateDirectoryW(g_dir, NULL);
     if (GetFileAttributesW(g_ini) == INVALID_FILE_ATTRIBUTES) {   /* UTF-16 BOM keeps names intact */
         FILE *f = _wfopen(g_ini, L"wb");
         if (f) { fwrite("\xFF\xFE", 1, 2, f); fclose(f); }
     }
+    g_bar = (int)GetPrivateProfileIntW(L"app", L"bar", 1, g_ini);
+    g_keepHist = (int)GetPrivateProfileIntW(L"app", L"keephist", 1, g_ini);
+    g_restore = (int)GetPrivateProfileIntW(L"app", L"restore", 0, g_ini);
+    g_saverMin = (int)GetPrivateProfileIntW(L"app", L"savermin",
+                     GetPrivateProfileIntW(L"app", L"saver", 1, g_ini) ? 15 : 0, g_ini);
+    if (g_saverMin < 0 || g_saverMin > 60) g_saverMin = 15;
+    g_autofill = (int)GetPrivateProfileIntW(L"app", L"autofill", 1, g_ini);
+    g_cookies = (int)GetPrivateProfileIntW(L"app", L"cookies", 1, g_ini);
+    g_askSave = (int)GetPrivateProfileIntW(L"app", L"asksave", 1, g_ini);
+    g_lowRam = (int)GetPrivateProfileIntW(L"app", L"lowram", small_pc(), g_ini);
+    g_search = (int)GetPrivateProfileIntW(L"app", L"search", 0, g_ini);
+    if (g_search < 0 || g_search > 3) g_search = 0;
     g_theme = (int)GetPrivateProfileIntW(L"app", L"theme", -1, g_ini);
     if (g_theme > 1) g_theme = -1;
     g_adblock = (int)GetPrivateProfileIntW(L"app", L"adblock", 1, g_ini);
@@ -200,9 +245,11 @@ static int in_blocklist(const char *host) {
     for (const char *p = host; p && strchr(p, '.'); p = strchr(p, '.') + 1) {
         uint64_t h = 0xcbf29ce484222325ULL;
         for (const char *c = p; *c; c++) h = (h ^ (unsigned char)*c) * 0x100000001b3ULL;
+        unsigned char key[5];
+        for (int i = 0; i < 5; i++) key[i] = (unsigned char)(h >> (56 - 8 * i));
         size_t lo = 0, hi = g_blockN;
-        while (lo < hi) { size_t m = (lo + hi) / 2; if (g_block[m] < h) lo = m + 1; else hi = m; }
-        if (lo < g_blockN && g_block[lo] == h) return 1;
+        while (lo < hi) { size_t m = (lo + hi) / 2; if (memcmp(g_block + m * 5, key, 5) < 0) lo = m + 1; else hi = m; }
+        if (lo < g_blockN && !memcmp(g_block + lo * 5, key, 5)) return 1;
     }
     return 0;
 }
@@ -231,6 +278,20 @@ static int should_block(const wchar_t *url, const wchar_t *page, int isDocument)
 }
 
 /* Hides leftover ad boxes. YouTube video ads are handled by res/youtube.js. */
+/* Hides cookie banners of the common consent tools and gives back page scrolling. */
+static const wchar_t *COOKIE_SCRIPT =
+    L"(()=>{if(window.__antifyCk)return;window.__antifyCk=1;const q='#onetrust-consent-sdk,#onetrust-banner-sdk,.onetrust-pc-dark-filter,#CybotCookiebotDial"
+    L"og,#CybotCookiebotDialogBodyUnderlay,#usercentrics-root,#didomi-host,.didomi-popup-backdrop,#truste-consent-track,.truste_overlay,.truste_box_overlay,"
+    L".fc-consent-root,[id^=\"sp_message_container_\"],.qc-cmp2-container,#qc-cmp2-container,.osano-cm-window,.osano-cm-dialog,.cc-window,.cc-banner,#cookie-l"
+    L"aw-info-bar,#cookie-notice,#cookieNotice,#CookieConsent,#cookiescript_injected,#cookiescript_injected_wrapper,.iubenda-cs-container,#iubenda-cs-banner"
+    L",#cmpbox,#cmpbox2,#gdpr-cookie-message,.gdpr-cookie-notice,#moove_gdpr_cookie_info_bar,.cky-consent-container,.cky-overlay,#cookie-consent,.cookie-con"
+    L"sent,#cookie-banner,.cookie-banner,.eu-cookie-compliance-banner,#sliding-popup,.js-cookie-consent,#hs-eu-cookie-confirmation,#cookieConsentContainer,y"
+    L"td-consent-bump-v2-lightbox,[role=\"dialog\"][aria-label*=\"cookie\" i],[role=\"dialog\"][aria-label*=\"consent\" i]';const st=document.createElement('style')"
+    L";st.textContent=q+'{display:none!important}';(document.head||document.documentElement).appendChild(st);let w=0;const fix=()=>{w=0;if(document.querySel"
+    L"ector(q)){for(const e of [document.documentElement,document.body]){if(e)e.style.setProperty('overflow','auto','important');}}};const mo=new MutationOb"
+    L"server(()=>{if(!w)w=setTimeout(fix,300);});mo.observe(document.documentElement,{childList:true,subtree:true});fix();setTimeout(()=>mo.disconnect(),200"
+    L"00);})();";
+
 static const wchar_t *PAGE_SCRIPT =
     L"(()=>{if(window.__antify)return;window.__antify=1;"
     L"const s=document.createElement('style');s.textContent='ins.adsbygoogle,[id^=\"google_ads_\"],[id^=\"div-gpt-ad\"],"
@@ -238,6 +299,8 @@ static const wchar_t *PAGE_SCRIPT =
     L"ytd-promoted-sparkles-web-renderer,#masthead-ad,.ytp-ad-overlay-container{display:none!important}';"
     L"(document.head||document.documentElement).appendChild(s);"
     L"})();";
+
+#include "library.inc"
 
 /* ------------------------------------------------------------------ COM callbacks */
 typedef struct { const void *vtbl; LONG ref; const IID *iid; void *ctx; } Handler;
@@ -271,8 +334,8 @@ static void send_config(Tab *t, const wchar_t *open) {
     wchar_t n[400], c[400], j[1100];
     if (!t || !t->wv) return;
     json_str(n, 400, g_name); json_str(c, 400, g_city);
-    swprintf(j, 1100, L"{\"theme\":%d,\"name\":\"%ls\",\"city\":\"%ls\",\"ztabs\":%d,\"zrail\":%d,\"accent\":%d,\"open\":\"%ls\"}",
-             g_theme, n, c, g_ztabs, g_zrail, g_accent, open);
+    swprintf(j, 1100, L"{\"theme\":%d,\"name\":\"%ls\",\"city\":\"%ls\",\"ztabs\":%d,\"zrail\":%d,\"accent\":%d,\"search\":%d,\"open\":\"%ls\"}",
+             g_theme, n, c, g_ztabs, g_zrail, g_accent, g_search, open);
     ICoreWebView2_PostWebMessageAsJson(t->wv, j);
 }
 static void broadcast(void) {
@@ -281,17 +344,62 @@ static void broadcast(void) {
 static void set_theme(int theme) {
     g_theme = theme ? 1 : 0;
     ini_int(L"theme", g_theme);
-    layout(); broadcast();
+    layout(); broadcast(); refresh_lists();
 }
 static void set_option(const wchar_t *key, int v) {
-    if (!wcscmp(key, L"ztabs")) g_ztabs = v == 1;
+    if (!wcscmp(key, L"bar")) g_bar = v == 1;
+    else if (!wcscmp(key, L"keephist")) g_keepHist = v == 1;
+    else if (!wcscmp(key, L"restore")) g_restore = v == 1;
+    else if (!wcscmp(key, L"savermin") && v >= 0 && v <= 60) g_saverMin = v;
+    else if (!wcscmp(key, L"lowram")) g_lowRam = v == 1;
+    else if (!wcscmp(key, L"asksave")) g_askSave = v == 1;
+    else if (!wcscmp(key, L"autofill")) { g_autofill = v == 1; for (int i = 0; i < g_count; i++) apply_autofill(g_tabs[i]); }
+    else if (!wcscmp(key, L"cookies")) g_cookies = v == 1;
+    else if (!wcscmp(key, L"search") && v >= 0 && v <= 3) g_search = v;
+    else if (!wcscmp(key, L"adblock")) g_adblock = v == 1;
+    else if (!wcscmp(key, L"popups")) g_popups = v == 1;
+    else if (!wcscmp(key, L"cosmetic")) { g_cosmetic = v == 1; sync_scripts(); }
+    else if (!wcscmp(key, L"strict")) { g_strict = v == 1; for (int i = 0; i < g_count; i++) apply_tracking(g_tabs[i]); }
+    else if (!wcscmp(key, L"ztabs")) g_ztabs = v == 1;
     else if (!wcscmp(key, L"zrail")) g_zrail = v == 1;
     else if (!wcscmp(key, L"accent") && v >= 0 && v < 5) g_accent = v;
     else return;
     ini_int(key, v < 0 ? 0 : v);
-    layout(); broadcast();
+    layout(); broadcast(); refresh_lists();
 }
 
+/* g_allow is a |site|site| list of places with shields off */
+static void allow_remove(const wchar_t *site) {
+    wchar_t key[280];
+    if (!site[0] || wcslen(site) > 270 || wcschr(site, L'|')) return;
+    swprintf(key, 280, L"|%ls|", site);
+    wchar_t *at = wcsstr(g_allow, key);
+    if (!at) return;
+    memmove(at + 1, at + wcslen(key), (wcslen(at + wcslen(key)) + 1) * sizeof(wchar_t));
+    ini_set(L"allow", g_allow);
+    sync_scripts();
+}
+/* edits made on the bookmarks page */
+static void page_bookmark(const wchar_t *op, wchar_t *data) {
+    marks_sync();
+    if (!wcscmp(op, L"import")) {
+        each_line(data, mark_line);
+    } else if (!wcscmp(op, L"del")) {
+        mark_remove(mark_index(data));
+    } else if (!wcscmp(op, L"set")) {             /* old address, new address, title */
+        wchar_t *url = wcschr(data, L'\n'), *title;
+        if (!url) return;
+        *url++ = 0;
+        title = wcschr(url, L'\n');
+        if (title) *title++ = 0;
+        if (!web_url(url)) return;
+        int i = mark_index(data), other = mark_index(url);
+        if (i >= 0 && (other < 0 || other == i)) mark_set(i, url, title);
+        else if (i < 0) { if (other >= 0) mark_set(other, url, title); else mark_add(url, title); }
+        else mark_remove(i);                       /* renamed onto an existing bookmark */
+    } else return;
+    marks_changed();
+}
 static HRESULT STDMETHODCALLTYPE on_message(Handler *h, ICoreWebView2 *wv, ICoreWebView2WebMessageReceivedEventArgs *a) {
     Tab *t = tab_by_id(h->ctx); LPWSTR src = NULL, msg = NULL;
     (void)wv;
@@ -308,6 +416,23 @@ static HRESULT STDMETHODCALLTYPE on_message(Handler *h, ICoreWebView2 *wv, ICore
     else if (!wcscmp(msg, L"profile") && x) {
         copy(g_name, x, 64); copy(g_city, y ? y : L"", 64);
         ini_set(L"name", g_name); ini_set(L"city", g_city);
+    }
+    else if (!wcscmp(msg, L"list") && x) send_list(t, x);
+    else if (!wcscmp(msg, L"bm") && x && y) page_bookmark(x, y);
+    else if (!wcscmp(msg, L"hist") && x) {
+        wchar_t *url = y ? wcschr(y, L'\n') : NULL;
+        if (url) *url++ = 0;
+        if (!wcscmp(x, L"del") && y && url) hist_remove(y, url);
+        else if (!wcscmp(x, L"clear")) DeleteFileW(g_hist);
+        send_list(t, L"history");
+    }
+    else if (!wcscmp(msg, L"data")) PostMessageW(g_wnd, WM_APP_CMD, CMD_CLEAR, 0);
+    else if (!wcscmp(msg, L"allow") && x && y && !wcscmp(x, L"del")) { allow_remove(y); refresh_lists(); }
+    else if (!wcscmp(msg, L"open") && x) {
+        if (!wcscmp(x, L"downloads")) PostMessageW(g_wnd, WM_APP_CMD, CMD_DOWNLOADS, 0);
+        else if (!wcscmp(x, L"customise")) PostMessageW(g_wnd, WM_APP_CMD, CMD_CUSTOMISE, 0);
+        else if (!wcscmp(x, L"incognito")) PostMessageW(g_wnd, WM_APP_CMD, CMD_INCOGNITO, 0);
+        else if (!wcscmp(x, L"data")) ShellExecuteW(g_wnd, L"open", g_dir, NULL, NULL, SW_SHOWNORMAL);
     }
     CoTaskMemFree(msg);
     return S_OK;
@@ -340,7 +465,7 @@ static HRESULT STDMETHODCALLTYPE on_request(Handler *h, ICoreWebView2 *wv, ICore
     ICoreWebView2WebResourceRequestedEventArgs_get_ResourceContext(a, &ctx);
     if (is_home(uri)) {
         static const struct { const wchar_t *path; int id; const wchar_t *type; } files[] = {
-            { L"", 101, L"Content-Type: text/html; charset=utf-8" },
+            { L"", 101, L"Content-Type: text/html; charset=utf-8\r\nX-Frame-Options: DENY" },
             { L"forest.jpg", 103, L"Content-Type: image/jpeg" }, { L"thumb0.jpg", 104, L"Content-Type: image/jpeg" },
             { L"thumb1.jpg", 105, L"Content-Type: image/jpeg" } };
         const wchar_t *p = uri + wcslen(HOME_URL);
@@ -348,9 +473,18 @@ static HRESULT STDMETHODCALLTYPE on_request(Handler *h, ICoreWebView2 *wv, ICore
         int found = 0;
         for (int i = 0; i < 4 && !found; i++)
             if (wcslen(files[i].path) == n && !wcsncmp(files[i].path, p, n)) {
-                DWORD len; const void *d = res(files[i].id, &len);
+                int id = files[i].id;
+                if (!n && !wcsncmp(p, L"?page=", 6))
+                    id = !wcsncmp(p + 6, L"settings", 8) ? 109 : !wcsncmp(p + 6, L"incognito", 9) ? 110 : 102;
+                DWORD len; const void *d = res(id, &len);
                 respond(a, d, len, 200, files[i].type); found = 1;
             }
+        if (!found && n >= 6 && n <= 7 && (p[0] == L'w' || p[0] == L't') && !wcsncmp(p + n - 4, L".jpg", 4)) {
+            int k = 0, ok = 1;      /* wallpapers: w0.jpg to w15.jpg, small previews t0.jpg to t15.jpg */
+            for (size_t i = 1; i < n - 4; i++) { if (p[i] < L'0' || p[i] > L'9') ok = 0; else k = k * 10 + (p[i] - L'0'); }
+            DWORD len = 0; const void *d = ok && k < 16 ? res((p[0] == L'w' ? 200 : 300) + k, &len) : NULL;
+            if (d) { respond(a, d, len, 200, L"Content-Type: image/jpeg"); found = 1; }
+        }
         if (!found) respond(a, NULL, 0, 404, L"");
     } else if (should_block(uri, t->page, ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT)) {
         respond(a, NULL, 0, 403, L"Access-Control-Allow-Origin: *");
@@ -372,7 +506,7 @@ static void show_url(int force) {
 }
 static void show_title(void) {
     Tab *t = cur(); wchar_t b[320];
-    swprintf(b, 320, L"%ls - %ls", t && t->title[0] ? t->title : L"New Tab", APP_NAME);
+    swprintf(b, 320, L"%ls - %ls%ls", t && t->title[0] ? t->title : L"New Tab", APP_NAME, g_incog ? L" (Incognito)" : L"");
     SetWindowTextW(g_wnd, b);
 }
 
@@ -388,8 +522,13 @@ static HRESULT STDMETHODCALLTYPE on_nav_start(Handler *h, ICoreWebView2 *wv, ICo
 CALLBACK_TYPE(on_nav_start)
 
 static HRESULT STDMETHODCALLTYPE on_nav_done(Handler *h, ICoreWebView2 *wv, ICoreWebView2NavigationCompletedEventArgs *a) {
-    Tab *t = tab_by_id(h->ctx); (void)wv; (void)a;
-    if (t) { t->loading = 0; repaint(); }
+    Tab *t = tab_by_id(h->ctx); BOOL ok = 0; (void)wv;
+    if (t) {
+        t->loading = 0;
+        ICoreWebView2NavigationCompletedEventArgs_get_IsSuccess(a, &ok);
+        if (ok) hist_add(t); else t->logged = text_hash(t->url);
+        repaint();
+    }
     return S_OK;
 }
 CALLBACK_TYPE(on_nav_done)
@@ -399,7 +538,7 @@ static HRESULT STDMETHODCALLTYPE on_source(Handler *h, ICoreWebView2 *wv, ICoreW
     if (!t) return S_OK;
     ICoreWebView2_get_Source(wv, &u);
     if (u) { take(t->url, URL_MAX, u); copy(t->page, t->url, URL_MAX); }
-    if (t == cur()) { show_url(0); repaint(); }
+    if (t == cur()) { show_url(0); layout(); }
     return S_OK;
 }
 CALLBACK_TYPE(on_source)
@@ -419,6 +558,7 @@ static HRESULT STDMETHODCALLTYPE on_title(Handler *h, ICoreWebView2 *wv, IUnknow
     if (!t) return S_OK;
     ICoreWebView2_get_DocumentTitle(wv, &s);
     if (s) take(t->title, 256, s);
+    if (!t->loading) hist_add(t);             /* sites that change page without reloading */
     if (t == cur()) show_title();
     repaint();
     return S_OK;
@@ -457,6 +597,7 @@ CALLBACK_TYPE(on_icon)
 static HRESULT STDMETHODCALLTYPE on_dom(Handler *h, ICoreWebView2 *wv, ICoreWebView2DOMContentLoadedEventArgs *a) {
     Tab *t = tab_by_id(h->ctx); (void)a;
     if (t && g_cosmetic && !is_home(t->page) && !site_paused(t->page)) ICoreWebView2_ExecuteScript(wv, PAGE_SCRIPT, NULL);
+    if (t && g_cookies && !is_home(t->page) && !site_paused(t->page)) ICoreWebView2_ExecuteScript(wv, COOKIE_SCRIPT, NULL);
     return S_OK;
 }
 CALLBACK_TYPE(on_dom)
@@ -467,9 +608,10 @@ static void create_view(Tab *t);
 static void finish_popup(Tab *t);
 static wchar_t *g_ytScript;
 static int yt_wanted(void) { return g_cosmetic && !site_paused(L"https://www.youtube.com/"); }
+static const wchar_t *home_url(void) { return g_incog ? INCOGNITO_URL : HOME_URL; }
 static void start_page(Tab *t) {
     if (t->popupArgs) finish_popup(t);       /* the pop-up starts loading now */
-    else if (FAILED(ICoreWebView2_Navigate(t->wv, t->url))) ICoreWebView2_Navigate(t->wv, HOME_URL);
+    else if (FAILED(ICoreWebView2_Navigate(t->wv, t->url))) ICoreWebView2_Navigate(t->wv, home_url());
 }
 static void drop_script(Tab *t) {
     if (t->script[0]) ICoreWebView2_RemoveScriptToExecuteOnDocumentCreated(t->wv, t->script);
@@ -494,6 +636,19 @@ static void sync_script(Tab *t) {
     ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler_Release(h);
 }
 static void sync_scripts(void) { for (int i = 0; i < g_count; i++) sync_script(g_tabs[i]); }
+
+/* Saving passwords and filling in forms. Never in incognito. */
+static void apply_autofill(Tab *t) {
+    ICoreWebView2Settings *st = NULL; ICoreWebView2Settings4 *s4 = NULL;
+    if (!t->wv || FAILED(ICoreWebView2_get_Settings(t->wv, &st)) || !st) return;
+    if (SUCCEEDED(ICoreWebView2Settings_QueryInterface(st, &IID_ICoreWebView2Settings4, (void **)&s4)) && s4) {
+        BOOL on = g_autofill && !g_incog;
+        ICoreWebView2Settings4_put_IsPasswordAutosaveEnabled(s4, on);
+        ICoreWebView2Settings4_put_IsGeneralAutofillEnabled(s4, on);
+        ICoreWebView2Settings4_Release(s4);
+    }
+    ICoreWebView2Settings_Release(st);
+}
 
 static void apply_tracking(Tab *t) {
     ICoreWebView2_13 *w13 = NULL; ICoreWebView2Profile *pr = NULL; ICoreWebView2Profile3 *p3 = NULL;
@@ -520,6 +675,12 @@ static HRESULT STDMETHODCALLTYPE on_popup(Handler *h, ICoreWebView2 *wv, ICoreWe
     else if (g_count < MAX_TABS) {
         Tab *n = add_tab(u ? u : L"about:blank", 1);
         if (n) {      /* hand the new view back so sign-in pop-ups keep their opener */
+            ICoreWebView2WindowFeatures *wf = NULL; BOOL sized = 0;
+            if (SUCCEEDED(ICoreWebView2NewWindowRequestedEventArgs_get_WindowFeatures(a, &wf)) && wf) {
+                ICoreWebView2WindowFeatures_get_HasSize(wf, &sized);
+                ICoreWebView2WindowFeatures_Release(wf);
+            }
+            if (sized) n->keep = t->keep = 1;       /* sign-in style window talking to its opener */
             n->popupArgs = a; ICoreWebView2NewWindowRequestedEventArgs_AddRef(a);
             ICoreWebView2NewWindowRequestedEventArgs_GetDeferral(a, &n->popupDeferral);
             create_view(n);
@@ -573,14 +734,179 @@ static HRESULT STDMETHODCALLTYPE on_failed(Handler *h, ICoreWebView2 *wv, ICoreW
 }
 CALLBACK_TYPE(on_failed)
 
+/* ---- "Save As" for downloads. The download waits (deferred) while the window is open. */
+typedef struct SaveAsk {
+    ICoreWebView2DownloadStartingEventArgs *args; ICoreWebView2Deferral *wait; struct SaveAsk *next;
+} SaveAsk;
+static SaveAsk *g_asks;
+
+/* A file already aimed somewhere else was chosen by the user, for example with "Save image as". */
+static int to_default_folder(ICoreWebView2 *wv, const wchar_t *path) {
+    ICoreWebView2_13 *w13 = NULL; ICoreWebView2Profile *pr = NULL; LPWSTR dir = NULL; int yes = 1;
+    if (SUCCEEDED(ICoreWebView2_QueryInterface(wv, &IID_ICoreWebView2_13, (void **)&w13)) && w13) {
+        if (SUCCEEDED(ICoreWebView2_13_get_Profile(w13, &pr)) && pr) {
+            if (SUCCEEDED(ICoreWebView2Profile_get_DefaultDownloadFolderPath(pr, &dir)) && dir) {
+                const wchar_t *slash = wcsrchr(path, L'\\');
+                size_t n = wcslen(dir);
+                while (n && dir[n - 1] == L'\\') n--;
+                yes = slash && (size_t)(slash - path) == n && !_wcsnicmp(path, dir, n);
+                CoTaskMemFree(dir);
+            }
+            ICoreWebView2Profile_Release(pr);
+        }
+        ICoreWebView2_13_Release(w13);
+    }
+    return yes;
+}
+static void ask_where(SaveAsk *q) {
+    wchar_t file[MAX_PATH] = L"", folder[MAX_PATH] = L""; LPWSTR suggested = NULL;
+    ICoreWebView2DownloadStartingEventArgs_get_ResultFilePath(q->args, &suggested);
+    if (suggested) {
+        copy(file, PathFindFileNameW(suggested), MAX_PATH);
+        copy(folder, suggested, MAX_PATH);
+        PathRemoveFileSpecW(folder);
+        CoTaskMemFree(suggested);
+    }
+    wchar_t last[MAX_PATH];
+    GetPrivateProfileStringW(L"app", L"savedir", L"", last, MAX_PATH, g_ini);
+    if (last[0] && PathIsDirectoryW(last)) copy(folder, last, MAX_PATH);
+    const wchar_t *ext = PathFindExtensionW(file);
+    OPENFILENAMEW o = { sizeof o };
+    o.hwndOwner = g_wnd; o.lpstrFile = file; o.nMaxFile = MAX_PATH; o.lpstrInitialDir = folder;
+    o.lpstrFilter = L"All files\0*.*\0"; o.lpstrTitle = L"Save download as";
+    o.lpstrDefExt = *ext ? ext + 1 : NULL;
+    o.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if (GetSaveFileNameW(&o)) {
+        ICoreWebView2DownloadStartingEventArgs_put_ResultFilePath(q->args, file);
+        PathRemoveFileSpecW(file);
+        ini_set(L"savedir", file);
+    } else ICoreWebView2DownloadStartingEventArgs_put_Cancel(q->args, TRUE);
+}
+/* One window at a time; downloads that arrive meanwhile wait their turn. */
+static void ask_downloads(void) {
+    static int open;
+    if (open) return;
+    open = 1;
+    while (g_asks) {
+        SaveAsk *q = g_asks;
+        ask_where(q);
+        g_asks = q->next;
+        ICoreWebView2Deferral_Complete(q->wait);
+        ICoreWebView2Deferral_Release(q->wait);
+        ICoreWebView2DownloadStartingEventArgs_Release(q->args);
+        free(q);
+    }
+    open = 0;
+}
+static HRESULT STDMETHODCALLTYPE on_download(Handler *h, ICoreWebView2 *wv, ICoreWebView2DownloadStartingEventArgs *a) {
+    Tab *t = tab_by_id(h->ctx);
+    if (t) t->keep = 1;
+    if (!g_askSave) return S_OK;
+    LPWSTR path = NULL;
+    ICoreWebView2DownloadStartingEventArgs_get_ResultFilePath(a, &path);
+    int ask = !path || to_default_folder(wv, path);
+    CoTaskMemFree(path);
+    if (!ask) return S_OK;
+    SaveAsk *q = (SaveAsk *)calloc(1, sizeof *q), **end = &g_asks;
+    if (!q || FAILED(ICoreWebView2DownloadStartingEventArgs_GetDeferral(a, &q->wait)) || !q->wait) { free(q); return S_OK; }
+    q->args = a; ICoreWebView2DownloadStartingEventArgs_AddRef(a);
+    while (*end) end = &(*end)->next;
+    *end = q;
+    PostMessageW(g_wnd, WM_APP_SAVEAS, 0, 0);
+    return S_OK;
+}
+CALLBACK_TYPE(on_download)
+
+/* ---- Screenshot of the visible page, saved through a Save As window. */
+static HRESULT STDMETHODCALLTYPE on_shot(Handler *h, HRESULT hr) {
+    IStream *s = (IStream *)h->ctx;
+    if (SUCCEEDED(hr)) PostMessageW(g_wnd, WM_APP_SHOT, 0, (LPARAM)s);
+    else { IStream_Release(s); MessageBoxW(g_wnd, L"Could not take the screenshot.", APP_NAME, MB_ICONERROR); }
+    return S_OK;
+}
+CALLBACK_TYPE(on_shot)
+static void take_shot(void) {
+    Tab *t = cur(); IStream *s = NULL;
+    if (!t || !t->wv) return;
+    if (FAILED(CreateStreamOnHGlobal(NULL, TRUE, &s)) || !s) return;
+    ICoreWebView2CapturePreviewCompletedHandler *h = MAKE(CoreWebView2CapturePreviewCompletedHandler, on_shot, s);
+    if (FAILED(ICoreWebView2_CapturePreview(t->wv, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, s, h))) IStream_Release(s);
+    ICoreWebView2CapturePreviewCompletedHandler_Release(h);
+}
+static void save_shot(IStream *s) {
+    STATSTG st; LARGE_INTEGER z = { 0 };
+    wchar_t file[MAX_PATH], dir[MAX_PATH] = L"";
+    SYSTEMTIME tm; GetLocalTime(&tm);
+    swprintf(file, MAX_PATH, L"Antify screenshot %04d-%02d-%02d %02d-%02d-%02d.png", tm.wYear, tm.wMonth, tm.wDay, tm.wHour, tm.wMinute, tm.wSecond);
+    GetPrivateProfileStringW(L"app", L"shotdir", L"", dir, MAX_PATH, g_ini);
+    if (!dir[0] || !PathIsDirectoryW(dir)) {
+        PWSTR pics = NULL;
+        if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_Pictures, 0, NULL, &pics))) { copy(dir, pics, MAX_PATH); CoTaskMemFree(pics); }
+    }
+    OPENFILENAMEW o = { sizeof o };
+    o.hwndOwner = g_wnd; o.lpstrFile = file; o.nMaxFile = MAX_PATH; o.lpstrInitialDir = dir;
+    o.lpstrFilter = L"PNG image\0*.png\0"; o.lpstrTitle = L"Save screenshot"; o.lpstrDefExt = L"png";
+    o.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if (GetSaveFileNameW(&o) && SUCCEEDED(IStream_Stat(s, &st, STATFLAG_NONAME)) && st.cbSize.QuadPart < (1ULL << 28)) {
+        size_t n = (size_t)st.cbSize.QuadPart; ULONG got = 0;
+        unsigned char *buf = (unsigned char *)malloc(n ? n : 1);
+        IStream_Seek(s, z, STREAM_SEEK_SET, NULL);
+        if (buf && SUCCEEDED(IStream_Read(s, buf, (ULONG)n, &got)) && got == n) {
+            FILE *f = _wfopen(file, L"wb");
+            if (f && fwrite(buf, 1, n, f) == n) { fclose(f); PathRemoveFileSpecW(file); ini_set(L"shotdir", file); }
+            else { if (f) fclose(f); MessageBoxW(g_wnd, L"Could not save the file there.", APP_NAME, MB_ICONERROR); }
+        }
+        free(buf);
+    }
+    IStream_Release(s);
+}
+
+/* Memory used by this window: the browser and every engine process it started. */
+typedef struct { DWORD cb, faults; SIZE_T peak, ws, a, b, c, d, pf, peakpf, priv, privws; ULONGLONG shared; } MEMCOUNTERS2;
+static void browser_memory(unsigned *mb, unsigned *procs) {
+    typedef BOOL (WINAPI *InfoFn)(HANDLE, void *, DWORD);
+    static InfoFn info; static int looked;
+    if (!looked) { looked = 1; HMODULE k = GetModuleHandleW(L"kernel32.dll"); if (k) info = (InfoFn)(void *)GetProcAddress(k, "K32GetProcessMemoryInfo"); }
+    *mb = 0; *procs = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE || !info) { if (snap != INVALID_HANDLE_VALUE) CloseHandle(snap); return; }
+    enum { MAXP = 512 };
+    static DWORD pid[MAXP], par[MAXP]; int n = 0;
+    PROCESSENTRY32W e = { sizeof e };
+    for (BOOL ok = Process32FirstW(snap, &e); ok && n < MAXP; ok = Process32NextW(snap, &e)) { pid[n] = e.th32ProcessID; par[n] = e.th32ParentProcessID; n++; }
+    CloseHandle(snap);
+    char in[MAXP] = { 0 };
+    for (int i = 0; i < n; i++) if (pid[i] == GetCurrentProcessId()) in[i] = 1;
+    for (int again = 1; again;) {            /* children, grandchildren... */
+        again = 0;
+        for (int i = 0; i < n; i++) if (!in[i]) for (int j = 0; j < n; j++) if (in[j] && par[i] == pid[j] && pid[i] != pid[j]) { in[i] = 1; again = 1; break; }
+    }
+    unsigned long long total = 0;
+    for (int i = 0; i < n; i++) {
+        if (!in[i]) continue;
+        HANDLE h = pid[i] == GetCurrentProcessId() ? GetCurrentProcess() : OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid[i]);
+        if (!h) continue;
+        MEMCOUNTERS2 m = { sizeof m };
+        if (info(h, &m, sizeof m)) { total += m.privws ? m.privws : m.ws; (*procs)++; }
+        if (h != GetCurrentProcess()) CloseHandle(h);
+    }
+    *mb = (unsigned)(total / (1024 * 1024));
+}
+
 static int shortcut(UINT vk) {
     int ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0, alt = GetKeyState(VK_MENU) < 0;
     int c = 0;
-    if (ctrl && !alt) {
+    if (ctrl && !alt && shift) {
+        if (vk == 'T') c = CMD_REOPEN; else if (vk == 'B') c = CMD_BAR; else if (vk == 'S') c = CMD_SHOT;
+        else if (vk == 'O') c = CMD_MANAGE; else if (vk == VK_DELETE) c = CMD_CLEAR;
+        else if (vk == 'N') c = CMD_INCOGNITO;
+        else if (vk == VK_TAB) c = CMD_PREV;
+    } else if (ctrl && !alt) {
         if (vk == 'T') c = CMD_NEW; else if (vk == 'W' || vk == VK_F4) c = CMD_CLOSE;
-        else if (vk == VK_TAB) c = shift ? CMD_PREV : CMD_NEXT;
+        else if (vk == VK_TAB) c = CMD_NEXT;
         else if (vk == 'L') c = CMD_FOCUSURL; else if (vk == 'D') c = CMD_MARK;
-        else if (vk == 'J') c = CMD_DOWNLOADS;
+        else if (vk == 'J') c = CMD_DOWNLOADS; else if (vk == 'H') c = CMD_HISTORY;
+        else if (vk == VK_OEM_COMMA) c = CMD_SETTINGS;
     } else if (alt && !ctrl) {
         if (vk == VK_LEFT) c = CMD_BACK; else if (vk == VK_RIGHT) c = CMD_FWD;
         else if (vk == VK_HOME) c = CMD_HOME; else if (vk == 'D') c = CMD_FOCUSURL;
@@ -610,6 +936,37 @@ static void finish_popup(Tab *t) {
     }
 }
 
+static void unload_tab(Tab *t);
+static void private_failed(void) {
+    static int told;
+    if (told) return;
+    told = 1;
+    MessageBoxW(g_wnd, L"Incognito needs a newer Microsoft Edge WebView2 Runtime.\nUpdate Microsoft Edge and try again.",
+                APP_NAME, MB_ICONWARNING);
+    PostMessageW(g_wnd, WM_CLOSE, 0, 0);
+}
+static int is_private(ICoreWebView2 *wv) {
+    ICoreWebView2_13 *w13 = NULL; ICoreWebView2Profile *pr = NULL; BOOL yes = FALSE;
+    if (SUCCEEDED(ICoreWebView2_QueryInterface(wv, &IID_ICoreWebView2_13, (void **)&w13)) && w13) {
+        if (SUCCEEDED(ICoreWebView2_13_get_Profile(w13, &pr)) && pr) {
+            if (FAILED(ICoreWebView2Profile_get_IsInPrivateModeEnabled(pr, &yes))) yes = FALSE;
+            ICoreWebView2Profile_Release(pr);
+        }
+        ICoreWebView2_13_Release(w13);
+    }
+    return yes;
+}
+static int create_private(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *h) {
+    ICoreWebView2Environment10 *e = NULL; ICoreWebView2ControllerOptions *o = NULL; int ok = 0;
+    if (FAILED(ICoreWebView2Environment_QueryInterface(g_env, &IID_ICoreWebView2Environment10, (void **)&e)) || !e) return 0;
+    if (SUCCEEDED(ICoreWebView2Environment10_CreateCoreWebView2ControllerOptions(e, &o)) && o) {
+        if (SUCCEEDED(ICoreWebView2ControllerOptions_put_IsInPrivateModeEnabled(o, TRUE)))
+            ok = SUCCEEDED(ICoreWebView2Environment10_CreateCoreWebView2ControllerWithOptions(e, g_wnd, o, h));
+        ICoreWebView2ControllerOptions_Release(o);
+    }
+    ICoreWebView2Environment10_Release(e);
+    return ok;
+}
 static HRESULT STDMETHODCALLTYPE on_controller(Handler *h, HRESULT hr, ICoreWebView2Controller *c) {
     Tab *t = tab_by_id(h->ctx);
     if (!t) { if (c) ICoreWebView2Controller_Close(c); return S_OK; }   /* closed while loading */
@@ -623,6 +980,12 @@ static HRESULT STDMETHODCALLTYPE on_controller(Handler *h, HRESULT hr, ICoreWebV
     t->ctl = c; ICoreWebView2Controller_AddRef(c);
     ICoreWebView2Controller_get_CoreWebView2(c, &t->wv);
     if (!t->wv) return S_OK;
+    apply_autofill(t);
+    if (g_incog && !is_private(t->wv)) {          /* never browse "privately" in the normal profile */
+        unload_tab(t); ICoreWebView2Controller_Close(c);
+        private_failed();
+        return S_OK;
+    }
     ICoreWebView2Controller2 *c2 = NULL;
     if (SUCCEEDED(ICoreWebView2Controller_QueryInterface(c, &IID_ICoreWebView2Controller2, (void **)&c2)) && c2) {
         COREWEBVIEW2_COLOR bg = { 255, 11, 12, 15 };
@@ -631,13 +994,24 @@ static HRESULT STDMETHODCALLTYPE on_controller(Handler *h, HRESULT hr, ICoreWebV
     }
     ICoreWebView2 *wv = t->wv;
     if (t->popupArgs) ICoreWebView2NewWindowRequestedEventArgs_put_NewWindow(t->popupArgs, wv);
+    /* One filter for every request type. Registering them type by type left the built-in
+       home screen unserved on some PCs, so the engine looked for it on the internet. */
     ICoreWebView2_22 *w22 = NULL;
+    HRESULT watched = E_FAIL;
     if (SUCCEEDED(ICoreWebView2_QueryInterface(wv, &IID_ICoreWebView2_22, (void **)&w22)) && w22) {
         /* also sees requests from iframes and service workers */
-        ICoreWebView2_22_AddWebResourceRequestedFilterWithRequestSourceKinds(w22, L"*",
+        watched = ICoreWebView2_22_AddWebResourceRequestedFilterWithRequestSourceKinds(w22, L"*",
             COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL);
         ICoreWebView2_22_Release(w22);
-    } else ICoreWebView2_AddWebResourceRequestedFilter(wv, L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    }
+    if (FAILED(watched)) ICoreWebView2_AddWebResourceRequestedFilter(wv, L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    /* the app's own pages are registered on their own as well */
+    ICoreWebView2_AddWebResourceRequestedFilter(wv, HOME_URL L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    ICoreWebView2_4 *w4 = NULL;
+    if (SUCCEEDED(ICoreWebView2_QueryInterface(wv, &IID_ICoreWebView2_4, (void **)&w4)) && w4) {
+        LISTEN(w4, ICoreWebView2_4_add_DownloadStarting, CoreWebView2DownloadStartingEventHandler, on_download, ctx);
+        ICoreWebView2_4_Release(w4);
+    }
     LISTEN(wv, ICoreWebView2_add_WebResourceRequested, CoreWebView2WebResourceRequestedEventHandler, on_request, ctx);
     LISTEN(wv, ICoreWebView2_add_NavigationStarting, CoreWebView2NavigationStartingEventHandler, on_nav_start, ctx);
     LISTEN(wv, ICoreWebView2_add_NavigationCompleted, CoreWebView2NavigationCompletedEventHandler, on_nav_done, ctx);
@@ -664,6 +1038,7 @@ static HRESULT STDMETHODCALLTYPE on_controller(Handler *h, HRESULT hr, ICoreWebV
     t->waiting = 1;                 /* load only once youtube.js is in place */
     sync_script(t);
     if (!t->scriptAsked && t->waiting) { t->waiting = 0; start_page(t); }
+    if (t != cur()) { ICoreWebView2Controller_put_IsVisible(c, FALSE); t->hiddenAt = GetTickCount(); }
     layout();
     if (t == cur() && GetFocus() != g_edit) ICoreWebView2Controller_MoveFocus(c, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
     return S_OK;
@@ -674,7 +1049,8 @@ static void create_view(Tab *t) {
     if (!g_env) return;
     ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *h =
         MAKE(CoreWebView2CreateCoreWebView2ControllerCompletedHandler, on_controller, (void *)(uintptr_t)t->id);
-    ICoreWebView2Environment_CreateCoreWebView2Controller(g_env, g_wnd, h);
+    if (!g_incog) ICoreWebView2Environment_CreateCoreWebView2Controller(g_env, g_wnd, h);
+    else if (!create_private(h)) private_failed();
     ICoreWebView2CreateCoreWebView2ControllerCompletedHandler_Release(h);
 }
 
@@ -695,6 +1071,21 @@ static void new_tab(const wchar_t *url, int activate) {
     create_view(t);
     if (activate && is_home(url) && g_theme >= 0) SetFocus(g_edit);
 }
+static void memory_level(Tab *t, int low) {
+    ICoreWebView2_19 *w19 = NULL;
+    if (t->wv && SUCCEEDED(ICoreWebView2_QueryInterface(t->wv, &IID_ICoreWebView2_19, (void **)&w19)) && w19) {
+        ICoreWebView2_19_put_MemoryUsageTargetLevel(w19, low ? COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                                                             : COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+        ICoreWebView2_19_Release(w19);
+    }
+}
+static void unload_tab(Tab *t) {          /* drop the page; it reloads when the tab is opened again */
+    if (t->wv) ICoreWebView2_Release(t->wv);
+    if (t->ctl) { ICoreWebView2Controller_Close(t->ctl); ICoreWebView2Controller_Release(t->ctl); }
+    t->wv = NULL; t->ctl = NULL; t->script[0] = 0;
+    t->scriptAsked = t->waiting = t->loading = t->canBack = t->canFwd = 0;
+    t->asleep = 1; t->hiddenAt = 0;
+}
 static void switch_tab(int i) {
     if (i < 0 || i >= g_count) return;
     Tab *old = cur();
@@ -705,7 +1096,9 @@ static void switch_tab(int i) {
         if (old->ctl) ICoreWebView2Controller_put_IsVisible(old->ctl, FALSE);
     }
     t->hiddenAt = 0;
+    memory_level(t, 0);
     if (t->ctl) ICoreWebView2Controller_put_IsVisible(t->ctl, TRUE);
+    if (t->asleep && g_env) { t->asleep = 0; t->loading = 1; create_view(t); }
     SendMessageW(g_edit, EM_SETMODIFY, FALSE, 0);
     show_url(1); show_title(); layout();
     if (t->ctl) ICoreWebView2Controller_MoveFocus(t->ctl, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
@@ -719,8 +1112,13 @@ static void free_tab(Tab *t) {
 }
 static void close_tab(int i) {
     if (i < 0 || i >= g_count) return;
-    if (g_count == 1) { PostMessageW(g_wnd, WM_CLOSE, 0, 0); return; }
     Tab *t = g_tabs[i];
+    hist_add(t);
+    if (web_url(t->url)) {                    /* remember it for Ctrl+Shift+T */
+        if (g_closedN == CLOSED_MAX) { free(g_closed[0]); memmove(g_closed, g_closed + 1, sizeof *g_closed * --g_closedN); }
+        g_closed[g_closedN++] = _wcsdup(t->url);
+    }
+    if (g_count == 1) { g_lastClosed = 1; PostMessageW(g_wnd, WM_CLOSE, 0, 0); return; }
     memmove(&g_tabs[i], &g_tabs[i + 1], sizeof(Tab *) * (g_count - i - 1));
     g_count--;
     int next = g_active;
@@ -730,27 +1128,55 @@ static void close_tab(int i) {
     switch_tab(next < 0 ? 0 : next);
 }
 
-/* Freeze background tabs after a minute to save RAM (never ones playing sound). */
+/* Background tabs: after 30 s freeze them and lower their memory; after 15 min
+ * (memory saver) unload them completely. Never one that is playing sound. */
 static HRESULT STDMETHODCALLTYPE on_suspended(Handler *h, HRESULT hr, BOOL ok) { (void)h; (void)hr; (void)ok; return S_OK; }
 CALLBACK_TYPE(on_suspended)
+static int playing_audio(Tab *t) {
+    BOOL audio = 0; ICoreWebView2_8 *w8 = NULL;
+    if (t->wv && SUCCEEDED(ICoreWebView2_QueryInterface(t->wv, &IID_ICoreWebView2_8, (void **)&w8)) && w8) {
+        ICoreWebView2_8_get_IsDocumentPlayingAudio(w8, &audio);
+        ICoreWebView2_8_Release(w8);
+    }
+    return audio;
+}
+static void freeze_tab(Tab *t) {          /* only works on a hidden page */
+    ICoreWebView2_3 *w3 = NULL;
+    if (t->wv && SUCCEEDED(ICoreWebView2_QueryInterface(t->wv, &IID_ICoreWebView2_3, (void **)&w3)) && w3) {
+        ICoreWebView2TrySuspendCompletedHandler *h = MAKE(CoreWebView2TrySuspendCompletedHandler, on_suspended, NULL);
+        ICoreWebView2_3_TrySuspend(w3, h);
+        ICoreWebView2TrySuspendCompletedHandler_Release(h);
+        ICoreWebView2_3_Release(w3);
+    }
+    memory_level(t, 1);
+}
+/* Low RAM mode keeps one recently used page loaded behind the current one. */
+static int newer_loaded(Tab *t, DWORD now) {
+    int n = 0;
+    for (int i = 0; i < g_count; i++) {
+        Tab *o = g_tabs[i];
+        if (i != g_active && o != t && o->wv && o->hiddenAt && now - o->hiddenAt < now - t->hiddenAt) n++;
+    }
+    return n;
+}
 static void trim_tabs(void) {
     for (int i = 0; i < g_count; i++) {
         Tab *t = g_tabs[i];
-        if (i == g_active || !t->wv || !t->hiddenAt || GetTickCount() - t->hiddenAt < 60000) continue;
-        BOOL audio = 0;
-        ICoreWebView2_8 *w8 = NULL;
-        if (SUCCEEDED(ICoreWebView2_QueryInterface(t->wv, &IID_ICoreWebView2_8, (void **)&w8)) && w8) {
-            ICoreWebView2_8_get_IsDocumentPlayingAudio(w8, &audio);
-            ICoreWebView2_8_Release(w8);
-        }
-        ICoreWebView2_3 *w3 = NULL;
-        if (!audio && SUCCEEDED(ICoreWebView2_QueryInterface(t->wv, &IID_ICoreWebView2_3, (void **)&w3)) && w3) {
-            ICoreWebView2TrySuspendCompletedHandler *h = MAKE(CoreWebView2TrySuspendCompletedHandler, on_suspended, NULL);
-            ICoreWebView2_3_TrySuspend(w3, h);
-            ICoreWebView2TrySuspendCompletedHandler_Release(h);
-            ICoreWebView2_3_Release(w3);
-        }
+        if (i == g_active || !t->wv || !t->hiddenAt) continue;
+        DWORD now = GetTickCount(), age = now - t->hiddenAt;
+        if (age < 30000 || t->loading || playing_audio(t)) continue;
+        int old = g_saverMin && age > (DWORD)g_saverMin * 60000;
+        int spare = g_lowRam && age > 60000 && newer_loaded(t, now) >= 1;
+        if (!t->keep && (old || spare)) { hist_add(t); unload_tab(t); continue; }
+        freeze_tab(t);
     }
+}
+/* A minimised window needs almost nothing, unless it is playing something. */
+static void minimised(void) {
+    Tab *t = cur();
+    if (!t || !t->ctl) return;
+    ICoreWebView2Controller_put_IsVisible(t->ctl, FALSE);
+    if (!t->loading && !playing_audio(t)) freeze_tab(t);
 }
 
 /* ------------------------------------------------------------------ address bar */
@@ -771,7 +1197,9 @@ static void go(const wchar_t *in) {
     if (!u[0] || FAILED(ICoreWebView2_Navigate(t->wv, u))) {
         char utf[URL_MAX];
         int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, utf, sizeof utf, NULL, NULL);
-        wchar_t *o = u + swprintf(u, URL_MAX, L"https://www.google.com/search?q=");
+        static const wchar_t *engines[4] = { L"https://www.google.com/search?q=", L"https://duckduckgo.com/?q=",
+                                             L"https://www.bing.com/search?q=", L"https://search.brave.com/search?q=" };
+        wchar_t *o = u + swprintf(u, URL_MAX, L"%ls", engines[g_search]);
         for (int i = 0; i < n - 1 && o < u + URL_MAX - 4; i++) {
             unsigned char c = (unsigned char)utf[i];
             if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || strchr("-_.~", c)) *o++ = c;
@@ -793,57 +1221,13 @@ static LRESULT CALLBACK edit_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == 'A' && GetKeyState(VK_CONTROL) < 0) { SendMessageW(h, EM_SETSEL, 0, -1); return 0; }
         if (shortcut((UINT)w)) return 0;
     }
-    if (m == WM_CHAR && (w == VK_RETURN || w == VK_ESCAPE || w == 1 || w == VK_TAB || w == 12 || w == 20 || w == 23 || w == 4 || w == 10)) return 0;
+    if (m == WM_CHAR && (w == VK_RETURN || w == VK_ESCAPE || w == 1 || w == VK_TAB || w == 12 || w == 20 || w == 23 || w == 4 || w == 10 ||
+        w == 2 || w == 14 || w == 15 || (w == 8 && GetKeyState(VK_CONTROL) < 0))) return 0;
     if (m == WM_LBUTTONDOWN && GetFocus() != h) selectOnUp = 1;
     LRESULT r = CallWindowProcW(g_editProc, h, m, w, l);
     if (m == WM_SETFOCUS) PostMessageW(h, EM_SETSEL, 0, -1);
     if (m == WM_LBUTTONUP && selectOnUp) { selectOnUp = 0; SendMessageW(h, EM_SETSEL, 0, -1); }
     return r;
-}
-
-/* ------------------------------------------------------------------ bookmarks */
-static int read_marks(wchar_t (*urls)[URL_MAX], wchar_t (*names)[128], int max) {
-    FILE *f = _wfopen(g_marks, L"rt, ccs=UTF-8");
-    int n = 0; wchar_t line[URL_MAX + 160];
-    if (!f) return 0;
-    while (n < max && fgetws(line, URL_MAX + 160, f)) {
-        line[wcscspn(line, L"\r\n")] = 0;
-        wchar_t *tab = wcschr(line, L'\t');
-        if (tab) *tab++ = 0;
-        if (!line[0]) continue;
-        copy(urls[n], line, URL_MAX); copy(names[n], tab ? tab : line, 128); n++;
-    }
-    fclose(f);
-    return n;
-}
-#define MARKS 60
-static wchar_t m_url[MARKS][URL_MAX], m_name[MARKS][128];
-static wchar_t g_markCache[MARKS * 512];
-static void cache_marks(void) {
-    int n = read_marks(m_url, m_name, MARKS);
-    size_t k = 0; g_markCache[k++] = L'\n'; g_markCache[k] = 0;
-    for (int i = 0; i < n; i++) {
-        size_t len = wcslen(m_url[i]);
-        if (k + len + 2 < MARKS * 512) { wcscpy(g_markCache + k, m_url[i]); k += len; g_markCache[k++] = L'\n'; g_markCache[k] = 0; }
-    }
-}
-static int is_marked(const wchar_t *u) {
-    wchar_t key[URL_MAX + 3];
-    swprintf(key, URL_MAX + 3, L"\n%ls\n", u);
-    return wcsstr(g_markCache, key) != NULL;
-}
-static void toggle_mark(void) {
-    Tab *t = cur();
-    if (!t || is_home(t->url)) return;
-    int n = read_marks(m_url, m_name, MARKS), found = -1;
-    for (int i = 0; i < n; i++) if (!wcscmp(m_url[i], t->url)) found = i;
-    FILE *f = _wfopen(g_marks, L"wt, ccs=UTF-8");
-    if (!f) return;
-    for (int i = 0; i < n; i++) if (i != found && !(found < 0 && n == MARKS && i == 0)) fwprintf(f, L"%ls\t%ls\n", m_url[i], m_name[i]);
-    if (found < 0) fwprintf(f, L"%ls\t%.127ls\n", t->url, t->title);
-    fclose(f);
-    cache_marks();
-    repaint();
 }
 
 /* ------------------------------------------------------------------ menus and commands */
@@ -855,39 +1239,129 @@ static void popup_menu(int btn, HMENU m) {
     DestroyMenu(m);
     if (c) command(c);
 }
+static void open_url(const wchar_t *u, int newTab) {
+    Tab *t = cur();
+    if (newTab) new_tab(u, 0);
+    else if (t && t->wv) {
+        ICoreWebView2_Navigate(t->wv, u);
+        if (t->ctl) ICoreWebView2Controller_MoveFocus(t->ctl, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    }
+}
+/* the bookmarks and history pages reuse a tab already showing one of our pages */
+static void open_page(const wchar_t *query) {
+    wchar_t u[128];
+    swprintf(u, 128, L"%ls%ls", HOME_URL, query);
+    Tab *t = cur();
+    if (t && t->wv && is_home(t->page)) ICoreWebView2_Navigate(t->wv, u);
+    else new_tab(u, 1);
+}
+static void menu_label(wchar_t *d, size_t n, const wchar_t *s) {
+    copy(d, s, n);
+    for (; *d; d++) if (*d == L'&' || *d == L'\t') *d = L' ';
+}
+static void append_marks(HMENU m, int from, int to) {
+    for (int i = from; i < g_markN && i < to; i++) {
+        wchar_t label[64];
+        menu_label(label, 64, g_mark[i].title);
+        AppendMenuW(m, MF_STRING, CMD_MARKS + i, label);
+    }
+}
+static void check_item(HMENU m, int cmd, const wchar_t *label, int on) {
+    AppendMenuW(m, MF_STRING | (on ? MF_CHECKED : 0), cmd, label);
+}
 static void main_menu(void) {
     HMENU m = CreatePopupMenu(), bm = CreatePopupMenu();
-    int n = read_marks(m_url, m_name, MARKS);
-    for (int i = 0; i < n; i++) {
-        wchar_t label[128]; copy(label, m_name[i], 60);
-        for (wchar_t *p = label; *p; p++) if (*p == L'&' || *p == L'\t') *p = L' ';
-        AppendMenuW(bm, MF_STRING, CMD_MARKS + i, label);
-    }
-    if (!n) AppendMenuW(bm, MF_STRING | MF_GRAYED, 0, L"No bookmarks yet");
+    AppendMenuW(bm, MF_STRING, CMD_MARK, L"Bookmark this page\tCtrl+D");
+    AppendMenuW(bm, MF_STRING, CMD_MANAGE, L"Manage bookmarks\tCtrl+Shift+O");
+    check_item(bm, CMD_BAR, L"Show the bar on websites too\tCtrl+Shift+B", g_bar);
+    if (g_markN) AppendMenuW(bm, MF_SEPARATOR, 0, NULL);
+    append_marks(bm, 0, MENU_MARKS);
+
     AppendMenuW(m, MF_STRING, CMD_NEW, L"New tab\tCtrl+T");
+    AppendMenuW(m, MF_STRING, CMD_INCOGNITO, g_incog ? L"New incognito tab\tCtrl+Shift+N" : L"New incognito window\tCtrl+Shift+N");
+    AppendMenuW(m, MF_STRING | (g_closedN ? 0 : MF_GRAYED), CMD_REOPEN, L"Reopen closed tab\tCtrl+Shift+T");
     AppendMenuW(m, MF_STRING, CMD_HOME, L"Home\tAlt+Home");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)bm, L"Bookmarks");
+    AppendMenuW(m, MF_STRING, CMD_HISTORY, L"History\tCtrl+H");
     AppendMenuW(m, MF_STRING, CMD_DOWNLOADS, L"Downloads\tCtrl+J");
+    AppendMenuW(m, MF_STRING, CMD_SHOT, L"Save screenshot\tCtrl+Shift+S");
     AppendMenuW(m, MF_STRING, CMD_FULL, L"Full screen\tF11");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m, MF_STRING, CMD_CUSTOMISE, L"Customise...");
-    if (g_theme == 1) AppendMenuW(m, MF_STRING | (g_ztabs ? MF_CHECKED : 0), CMD_TOPTABS, L"Tabs on top bar");
-    AppendMenuW(m, MF_STRING, CMD_THEME, g_theme == 1 ? L"Switch to Minimal" : L"Switch to Zen Forest");
-    AppendMenuW(m, MF_STRING, CMD_CHOOSER, L"Theme chooser...");
-    AppendMenuW(m, MF_STRING | (g_adblock ? MF_CHECKED : 0), CMD_BLOCKER, L"Block ads and trackers");
+    AppendMenuW(m, MF_STRING, CMD_SETTINGS, L"Settings\tCtrl+,");
+    if (!g_incog) AppendMenuW(m, MF_STRING, CMD_CLEAR, L"Clear browsing data...\tCtrl+Shift+Del");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, CMD_ABOUT, L"About");
-    AppendMenuW(m, MF_STRING, CMD_EXIT, L"Exit");
+    AppendMenuW(m, MF_STRING, CMD_EXIT, g_incog ? L"Close incognito" : L"Exit");
     popup_menu(BT_MENU, m);
+}
+/* starts this program again, for the incognito window and for pages that belong to the normal one */
+static void spawn_self(const wchar_t *flag, const wchar_t *url) {
+    wchar_t exe[MAX_PATH], cmd[URL_MAX + MAX_PATH + 40];
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (url && (wcschr(url, L'"') || !web_url(url))) url = NULL;
+    swprintf(cmd, URL_MAX + MAX_PATH + 40, url ? L"\"%ls\" %ls \"%ls\"" : L"\"%ls\" %ls", exe, flag, url);
+    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+    AllowSetForegroundWindow(ASFW_ANY);
+    if (CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+}
+/* right-click on a bookmark in the bar */
+static void mark_menu(int i) {
+    if (i < 0 || i >= g_markN) return;
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, 1, L"Open");
+    AppendMenuW(m, MF_STRING, 2, L"Open in new tab");
+    AppendMenuW(m, MF_STRING, 5, L"Open in incognito");
+    AppendMenuW(m, MF_STRING, 3, L"Edit...");
+    AppendMenuW(m, MF_STRING, 4, L"Delete");
+    POINT p; GetCursorPos(&p);
+    int c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, g_wnd, NULL);
+    DestroyMenu(m);
+    if (i >= g_markN) return;
+    if (c == 1) open_url(g_mark[i].url, 0);
+    else if (c == 2) open_url(g_mark[i].url, 1);
+    else if (c == 3) { wchar_t q[48]; swprintf(q, 48, L"?page=bookmarks&edit=%d", i); open_page(q); }
+    else if (c == 5) { if (g_incog) open_url(g_mark[i].url, 1); else spawn_self(L"--incognito", g_mark[i].url); }
+    else if (c == 4) {
+        wchar_t *u = _wcsdup(g_mark[i].url);
+        marks_sync(); mark_remove(mark_index(u)); marks_changed();
+        free(u);
+    }
+}
+static HRESULT STDMETHODCALLTYPE on_cleared(Handler *h, HRESULT hr) { (void)h; (void)hr; return S_OK; }
+CALLBACK_TYPE(on_cleared)
+static void clear_data(void) {
+    if (g_incog) return;
+    if (MessageBoxW(g_wnd, L"Delete history, cache, cookies and saved site data?\n\n"
+                    L"You will be signed out of websites. Bookmarks are kept.", APP_NAME,
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+    DeleteFileW(g_hist);
+    DeleteFileW(g_sess);
+    while (g_closedN) free(g_closed[--g_closedN]);
+    Tab *t = cur();
+    ICoreWebView2_13 *w13 = NULL; ICoreWebView2Profile *pr = NULL; ICoreWebView2Profile2 *p2 = NULL;
+    if (t && t->wv && SUCCEEDED(ICoreWebView2_QueryInterface(t->wv, &IID_ICoreWebView2_13, (void **)&w13)) && w13) {
+        if (SUCCEEDED(ICoreWebView2_13_get_Profile(w13, &pr)) && pr) {
+            if (SUCCEEDED(ICoreWebView2Profile_QueryInterface(pr, &IID_ICoreWebView2Profile2, (void **)&p2)) && p2) {
+                ICoreWebView2ClearBrowsingDataCompletedHandler *h = MAKE(CoreWebView2ClearBrowsingDataCompletedHandler, on_cleared, NULL);
+                ICoreWebView2Profile2_ClearBrowsingDataAll(p2, h);
+                ICoreWebView2ClearBrowsingDataCompletedHandler_Release(h);
+                ICoreWebView2Profile2_Release(p2);
+            }
+            ICoreWebView2Profile_Release(pr);
+        }
+        ICoreWebView2_13_Release(w13);
+    }
+    refresh_lists();
 }
 static void command(int c) {
     Tab *t = cur();
-    if (c >= CMD_MARKS && c < CMD_MARKS + MARKS) {
-        if (t && t->wv) ICoreWebView2_Navigate(t->wv, m_url[c - CMD_MARKS]);
+    if (c >= CMD_MARKS && c < CMD_MARKS + g_markN) {
+        open_url(g_mark[c - CMD_MARKS].url, 0);
         return;
     }
     switch (c) {
-    case CMD_NEW: new_tab(HOME_URL, 1); break;
+    case CMD_NEW: new_tab(home_url(), 1); break;
     case CMD_CLOSE: close_tab(g_active); break;
     case CMD_NEXT: switch_tab((g_active + 1) % g_count); break;
     case CMD_PREV: switch_tab((g_active + g_count - 1) % g_count); break;
@@ -895,20 +1369,14 @@ static void command(int c) {
     case CMD_RELOAD: if (t && t->wv) { if (t->loading) { ICoreWebView2_Stop(t->wv); t->loading = 0; repaint(); } else ICoreWebView2_Reload(t->wv); } break;
     case CMD_BACK: if (t && t->wv) ICoreWebView2_GoBack(t->wv); break;
     case CMD_FWD: if (t && t->wv) ICoreWebView2_GoForward(t->wv); break;
-    case CMD_HOME: if (t && t->wv) ICoreWebView2_Navigate(t->wv, HOME_URL); break;
+    case CMD_HOME: if (t && t->wv) ICoreWebView2_Navigate(t->wv, home_url()); break;
     case CMD_FULL: set_full(!g_full); break;
     case CMD_THEME: set_theme(g_theme == 1 ? 0 : 1); break;
     case CMD_TOPTABS: set_option(L"ztabs", !g_ztabs); break;
     case CMD_CUSTOMISE:
-        if (t && t->wv && is_home(t->page)) send_config(t, L"customise");
+        if (t && t->wv && is_home(t->page) && !wcsstr(t->page, L"page=")) send_config(t, L"customise");
         else new_tab(HOME_URL L"?customise", 1);
         break;
-    case CMD_CHOOSER:
-        new_tab(HOME_URL L"?setup", 1); break;
-    case CMD_BLOCKER:
-        g_adblock = !g_adblock; ini_int(L"adblock", g_adblock);
-        if (t && t->wv && !is_home(t->page)) ICoreWebView2_Reload(t->wv);
-        repaint(); break;
     case CMD_PAUSE: {
         char h[256]; wchar_t key[280];
         if (!t || !host_of(t->page, h, sizeof h)) break;
@@ -918,17 +1386,41 @@ static void command(int c) {
         else if (wcslen(g_allow) + wcslen(key) < 4090) wcscat(g_allow, key + 1);
         ini_set(L"allow", g_allow);
         sync_scripts();
+        refresh_lists();
         if (t->wv) ICoreWebView2_Reload(t->wv);
         repaint(); break; }
     case CMD_MARK: toggle_mark(); break;
+    case CMD_REOPEN:
+        if (g_closedN) { wchar_t *u = g_closed[--g_closedN]; new_tab(u, 1); free(u); }
+        break;
+    case CMD_BAR: set_option(L"bar", !g_bar); break;
+    case CMD_MANAGE: open_page(L"?page=bookmarks"); break;
+    case CMD_HISTORY:
+        if (g_incog) { spawn_self(L"--history", NULL); break; }
+        if (t) hist_add(t);
+        open_page(L"?page=history"); break;
+    case CMD_SETTINGS:
+        if (g_theme < 0) break;
+        if (g_incog) spawn_self(L"--settings", NULL); else open_page(L"?page=settings");
+        break;
+    case CMD_INCOGNITO:
+        if (g_theme < 0) break;
+        if (g_incog) new_tab(INCOGNITO_URL, 1); else spawn_self(L"--incognito", NULL);
+        break;
+    case CMD_CLEAR: clear_data(); break;
+    case CMD_DUP: if (t) new_tab(t->url, 1); break;
+    case CMD_OTHERS:
+        for (int i = g_count - 1; i >= 0; i--) if (g_tabs[i] != t) close_tab(i);
+        break;
     case CMD_DOWNLOADS: {
         ICoreWebView2_9 *w9 = NULL;
         if (t && t->wv && SUCCEEDED(ICoreWebView2_QueryInterface(t->wv, &IID_ICoreWebView2_9, (void **)&w9)) && w9) {
             ICoreWebView2_9_OpenDefaultDownloadDialog(w9); ICoreWebView2_9_Release(w9);
         }
         break; }
+    case CMD_SHOT: take_shot(); break;
     case CMD_ABOUT:
-        MessageBoxW(g_wnd, L"Antify Browser 1.2\n\nNative C shell on the Microsoft Edge WebView2 engine.\n"
+        MessageBoxW(g_wnd, L"Antify Browser " APP_VERSION L"\n\nNative C shell on the Microsoft Edge WebView2 engine.\n"
             L"Block list: StevenBlack/hosts (MIT).\nWeather: Open-Meteo.com (CC BY 4.0).",
             L"About", MB_OK); break;
     case CMD_EXIT: PostMessageW(g_wnd, WM_CLOSE, 0, 0); break;
@@ -937,7 +1429,7 @@ static void command(int c) {
 
 /* ------------------------------------------------------------------ layout */
 static void add_btn(int id, int x, int y, int w, int h) {
-    if (g_btnN < 96) { g_btn[g_btnN].id = id; SetRect(&g_btn[g_btnN].r, x, y, x + w, y + h); g_btnN++; }
+    if (g_btnN < 192) { g_btn[g_btnN].id = id; SetRect(&g_btn[g_btnN].r, x, y, x + w, y + h); g_btnN++; }
 }
 static void add_tab_btns(int i, int x, int y, int w, int h) {
     if (w > S(64) || (i == g_active && w > S(40)))
@@ -945,6 +1437,37 @@ static void add_tab_btns(int i, int x, int y, int w, int h) {
     add_btn(BT_TAB + i, x, y, w, h);
 }
 static int bar_height(void) { int m = mode(); return m == M_MIN ? S(44) : m == M_SIDE ? S(46) : m == M_TOP ? S(40) : S(34); }
+static int chrome_height(void) { return mode() == M_TOP ? S(84) : bar_height(); }
+/* The home screen always has the bookmarks bar; websites have it when the option is on. */
+static int on_home_screen(void) {
+    Tab *t = cur();
+    return t && is_home(t->url) && !wcsstr(t->url, L"setup") && (!wcsstr(t->url, L"page=") || wcsstr(t->url, L"page=incognito"));
+}
+static int marks_height(void) {
+    if (g_theme < 0 || g_full) return 0;
+    return on_home_screen() || (g_bar && g_markN) ? S(30) : 0;
+}
+static void add_mark_btns(int W) {
+    int m = mode(), y = chrome_height() + S(2), x = S(8), right = W - S(8);
+    if (m == M_SIDE) { if (g_zrail) right -= S(48); else x += S(48); }
+    HDC dc = GetDC(g_wnd);
+    HGDIOBJ old = SelectObject(dc, g_font);
+    for (int i = 0; i < g_markN && g_btnN < 180; i++) {
+        if (!g_mark[i].width) {
+            SIZE sz; GetTextExtentPoint32W(dc, g_mark[i].title, (int)wcslen(g_mark[i].title), &sz);
+            g_mark[i].width = sz.cx + S(36) < S(160) ? sz.cx + S(36) : S(160);
+        }
+        int w = g_mark[i].width;
+        if (x + w > right - (i + 1 < g_markN ? S(32) : 0)) {
+            add_btn(BT_MORE, right - S(28), y, S(28), S(26));
+            break;
+        }
+        add_btn(BT_MARK0 + i, x, y, w, S(26));
+        x += w + S(2);
+    }
+    SelectObject(dc, old);
+    ReleaseDC(g_wnd, dc);
+}
 static void build_buttons(const RECT *c) {
     int W = c->right, H = c->bottom, m = mode(), b = S(32);
     Tab *t = cur();
@@ -1006,6 +1529,7 @@ static void build_buttons(const RECT *c) {
         add_btn(BT_THEME, rail + S(8), H - S(40), b, b);
     }
     if (!IsRectEmpty(&g_pill)) add_btn(BT_STAR, g_pill.right - S(32), g_pill.top + S(2), S(28), S(28));
+    if (marks_height()) add_mark_btns(W);
 }
 static void layout(void) {
     if (!g_wnd) return;
@@ -1014,7 +1538,7 @@ static void layout(void) {
     build_buttons(&c);
     g_content = c;
     if (!g_full) {
-        g_content.top = mode() == M_TOP ? S(84) : bar_height();
+        g_content.top = chrome_height() + marks_height();
         if (mode() == M_SIDE) { if (g_zrail) g_content.right -= S(48); else g_content.left = S(48); }
     }
     if (!g_full && g_theme >= 0) {
@@ -1036,7 +1560,18 @@ static void repaint(void) {
 
 /* ------------------------------------------------------------------ drawing */
 static GpGraphics *G;
+/* dark chrome colours turn violet in the incognito window */
+static UINT32 tint(UINT32 c) {
+    UINT32 r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+    if (!g_incog || (c >> 24) != 255 || r > 90 || g > 90 || b > 90) return c;
+    return 0xFF000000 | ((r * 78 + 92 * 22) / 100) << 16 | ((g * 78 + 44 * 22) / 100) << 8 | ((b * 78 + 150 * 22) / 100);
+}
+static COLORREF tint_ref(int r, int g, int b) {
+    UINT32 c = tint(0xFF000000 | r << 16 | g << 8 | b);
+    return RGB((c >> 16) & 255, (c >> 8) & 255, c & 255);
+}
 static void rrect(RECT r, float rad, UINT32 argb) {
+    argb = tint(argb);
     GpPath *p; GpBrush *b; float x = r.left, y = r.top, w = r.right - r.left, h = r.bottom - r.top, d = rad * 2;
     if (d > w) d = w;
     if (d > h) d = h;
@@ -1096,6 +1631,10 @@ static void icon(int what, float cx, float cy, UINT32 col, int on) {
     case BT_HOME: LN(2, 8, 8, 2.5f); LN(8, 2.5f, 14, 8); LN(3.8f, 7, 3.8f, 13.5f); LN(3.8f, 13.5f, 12.2f, 13.5f); LN(12.2f, 13.5f, 12.2f, 7); break;
     case -1: /* globe */
         GdipDrawEllipse(G, p, X(2), Y(2), 12 * k, 12 * k); GdipDrawEllipse(G, p, X(5.3f), Y(2), 5.4f * k, 12 * k); LN(2, 8, 14, 8); break;
+    case BT_INCOG:
+        LN(1.5f, 6.5f, 14.5f, 6.5f); LN(4, 6.5f, 5.2f, 2); LN(5.2f, 2, 10.8f, 2); LN(10.8f, 2, 12, 6.5f);
+        GdipDrawEllipse(G, p, X(2), Y(9), 4.6f * k, 4.6f * k); GdipDrawEllipse(G, p, X(9.4f), Y(9), 4.6f * k, 4.6f * k);
+        LN(6.6f, 10.8f, 9.4f, 10.8f); break;
     case BT_CUSTOM:
         LN(2, 5, 8, 5); LN(12.5f, 5, 14, 5); GdipDrawEllipse(G, p, X(8.2f), Y(2.9f), 4.2f * k, 4.2f * k);
         LN(2, 11, 3.5f, 11); LN(8, 11, 14, 11); GdipDrawEllipse(G, p, X(3.7f), Y(8.9f), 4.2f * k, 4.2f * k); break;
@@ -1123,20 +1662,20 @@ static void paint(HDC out) {
     HDC dc = CreateCompatibleDC(out);
     HBITMAP bmp = CreateCompatibleBitmap(out, c.right, c.bottom), old = (HBITMAP)SelectObject(dc, bmp);
     int m = mode(), strip = m == M_MIN || m == M_TOP;
-    HBRUSH br = CreateSolidBrush(m == M_MIN ? RGB(14, 14, 16) : m == M_SETUP ? RGB(11, 12, 15) : RGB(27, 30, 40));
+    HBRUSH br = CreateSolidBrush(m == M_MIN ? tint_ref(14, 14, 16) : m == M_SETUP ? RGB(11, 12, 15) : tint_ref(27, 30, 40));
     FillRect(dc, &c, br); DeleteObject(br);
     GdipCreateFromHDC(dc, &G); GdipSetSmoothingMode(G, 4); GdipSetInterpolationMode(G, 7);
     Tab *t = cur();
-    UINT32 accent = ACCENTS[g_accent];
+    UINT32 accent = g_incog ? 0xFFB794F6 : ACCENTS[g_accent];
     float rad = (float)S(9);
-    if (m == M_TOP && !g_full) { RECT tb = { 0, S(40), c.right, S(84) }; rrect(tb, 0, 0xFF262A36); }
+    if (m == M_TOP && !g_full) { RECT tb = { 0, S(40), c.right, S(84) + marks_height() }; rrect(tb, 0, 0xFF262A36); }
     if (m != M_SETUP && !g_full)
         rrect(g_pill, (g_pill.bottom - g_pill.top) / 2.0f, m == M_MIN ? 0xFF1A1A1E : m == M_TOP ? 0xFF1B1E28 : 0xFF2A2E3B);
 
     /* tab backgrounds first so their close buttons stay on top, then everything else */
     for (int i = 0; i < g_btnN; i++) {
         Btn *b = &g_btn[i]; int id = b->id;
-        if (id < BT_TAB || id >= BT_TABX) continue;
+        if (!IS_TAB(id)) continue;
         Tab *x = g_tabs[id - BT_TAB];
         int on = id - BT_TAB == g_active, hot = g_hot == id || g_hot == id - BT_TAB + BT_TABX;
         int w = b->r.right - b->r.left;
@@ -1166,8 +1705,15 @@ static void paint(HDC out) {
         Btn *b = &g_btn[i]; int id = b->id, hot = g_hot == id;
         float cx = (b->r.left + b->r.right) / 2.0f, cy = (b->r.top + b->r.bottom) / 2.0f;
         UINT32 col = 0xFFD5D7DD;
-        if (id >= BT_TAB && id < BT_TABX) continue;
-        if (id >= BT_TABX) {
+        if (IS_TAB(id)) continue;
+        if (id >= BT_MARK0) {
+            static const UINT32 tone[6] = { 0xFF4F8CFF, 0xFF34C38F, 0xFFA78BFA, 0xFFF59E5B, 0xFFE5637A, 0xFF38BDF8 };
+            if (hot) rrect(b->r, (float)S(7), 0x1EFFFFFF);
+            RECT tile = { b->r.left + S(7), (int)cy - S(8), b->r.left + S(23), (int)cy + S(8) };
+            if (id - BT_MARK0 < g_markN) rrect(tile, (float)S(5), tone[text_hash(g_mark[id - BT_MARK0].url) % 6]);
+            continue;
+        }
+        if (IS_TABX(id)) {
             if (hot) dot(cx, cy, (float)S(9), 0xFF4A4D55);
             icon(BT_CLOSE, cx, cy, 0xFF9A9DA5, 0);
             continue;
@@ -1179,8 +1725,13 @@ static void paint(HDC out) {
         }
         if ((id == BT_BACK && !(t && t->canBack)) || (id == BT_FWD && !(t && t->canFwd))) col = 0xFF5C6069;
         int on = 0, what = id;
+        if (id == BT_MORE) {
+            icon(BT_FWD, cx - S(3), cy, col, 0);
+            continue;
+        }
         if (id == BT_MAX) on = IsZoomed(g_wnd);
         if (id == BT_STAR) on = t && is_marked(t->url);
+        if (id == BT_THEME && g_incog) { what = BT_INCOG; col = accent; }
         if (id == BT_RELOAD && t && t->loading) what = BT_CLOSE;
         if (id == BT_SHIELD) {
             on = !(t && site_paused(t->page));
@@ -1202,9 +1753,26 @@ static void paint(HDC out) {
     }
     GdipDeleteGraphics(G);
     if (count[0]) text(dc, count, badge, RGB(255, 255, 255), g_small, DT_CENTER);
+    for (int i = 0; i < g_btnN; i++) {
+        int k = g_btn[i].id - BT_MARK0;
+        if (k < 0 || k >= g_markN) continue;
+        RECT r = g_btn[i].r, tile = { r.left + S(7), r.top, r.left + S(23), r.bottom };
+        const wchar_t *p = g_mark[k].title;
+        wchar_t first[3] = { (wchar_t)towupper(p[0]), 0, 0 };
+        if (IS_HIGH_SURROGATE(p[0])) { first[0] = p[0]; first[1] = p[1]; }
+        text(dc, first, tile, RGB(16, 18, 24), g_small, DT_CENTER);
+        r.left += S(29); r.right -= S(6);
+        text(dc, p, r, RGB(205, 207, 214), g_font, DT_END_ELLIPSIS);
+    }
+    if (marks_height() && !g_markN) {
+        RECT r = { S(16), chrome_height() + S(2), c.right - S(16), chrome_height() + S(28) };
+        if (m == M_SIDE) { if (g_zrail) r.right -= S(48); else r.left += S(48); }
+        text(dc, L"Your bookmarks will appear here. Open a website and press the star to add it.",
+             r, RGB(128, 132, 144), g_font, DT_LEFT | DT_END_ELLIPSIS);
+    }
     if (strip) for (int i = 0; i < g_btnN; i++) {
         int id = g_btn[i].id;
-        if (id < BT_TAB || id >= BT_TABX) continue;
+        if (!IS_TAB(id)) continue;
         RECT r = g_btn[i].r; r.left += S(32); r.right -= S(26);
         if (r.right - r.left > S(20))
             text(dc, g_tabs[id - BT_TAB]->title, r, id - BT_TAB == g_active ? RGB(240, 241, 244) : RGB(150, 153, 161), g_font, DT_END_ELLIPSIS);
@@ -1349,6 +1917,7 @@ static void panel_option(int i) {
     else if (i == 2) { g_cosmetic = !g_cosmetic; ini_int(L"cosmetic", g_cosmetic); sync_scripts(); }
     else { g_strict = !g_strict; ini_int(L"strict", g_strict); if (t) apply_tracking(t); }
     if (t && t->wv && !is_home(t->page)) ICoreWebView2_Reload(t->wv);
+    refresh_lists();
     repaint();
 }
 static LRESULT CALLBACK panel_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -1394,18 +1963,28 @@ static int hit(int x, int y) {
     return BT_NONE;
 }
 static void click(int id) {
-    if (id >= BT_TABX) close_tab(id - BT_TABX);
-    else if (id >= BT_TAB) switch_tab(id - BT_TAB);
+    if (IS_TABX(id)) close_tab(id - BT_TABX);
+    else if (IS_TAB(id)) switch_tab(id - BT_TAB);
+    else if (id >= BT_MARK0) { if (id - BT_MARK0 < g_markN) open_url(g_mark[id - BT_MARK0].url, GetKeyState(VK_CONTROL) < 0); }
     else switch (id) {
+    case BT_MORE: {
+        int shown = 0;
+        for (int i = 0; i < g_btnN; i++) if (g_btn[i].id >= BT_MARK0) shown++;
+        HMENU mn = CreatePopupMenu();
+        append_marks(mn, shown, shown + MENU_MARKS);
+        AppendMenuW(mn, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(mn, MF_STRING, CMD_MANAGE, L"Manage bookmarks");
+        popup_menu(BT_MORE, mn);
+        break; }
     case BT_BACK: command(CMD_BACK); break;
     case BT_FWD: command(CMD_FWD); break;
     case BT_RELOAD: command(CMD_RELOAD); break;
     case BT_NEW: command(CMD_NEW); break;
     case BT_HOME: command(CMD_HOME); break;
     case BT_STAR: command(CMD_MARK); break;
-    case BT_THEME: command(CMD_THEME); break;
+    case BT_THEME: command(g_incog ? CMD_HOME : CMD_THEME); break;
     case BT_SHIELD: if (g_panel) close_panel(); else if (!g_panelWasOpen) open_panel(); break;
-    case BT_CUSTOM: command(CMD_CUSTOMISE); break;
+    case BT_CUSTOM: command(CMD_SETTINGS); break;
     case BT_MENU: main_menu(); break;
     case BT_MIN: ShowWindow(g_wnd, SW_MINIMIZE); break;
     case BT_MAX: ShowWindow(g_wnd, IsZoomed(g_wnd) ? SW_RESTORE : SW_MAXIMIZE); break;
@@ -1419,6 +1998,7 @@ static void make_fonts(void) {
     if (g_title) { DeleteObject(g_title); DeleteObject(g_big); DeleteObject(g_body); DeleteObject(g_bodyBold); }
     g_font = FONT(12, FW_NORMAL); g_small = FONT(10, FW_BOLD); g_editFont = FONT(14, FW_NORMAL);
     g_title = FONT(18, FW_BOLD); g_big = FONT(26, FW_SEMIBOLD); g_body = FONT(14, FW_NORMAL); g_bodyBold = FONT(14, FW_BOLD);
+    for (int i = 0; i < g_markN; i++) g_mark[i].width = 0;
     if (g_edit) SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_editFont, TRUE);
 }
 
@@ -1452,8 +2032,8 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0; }
     case WM_SIZE:
         close_panel();
-        if (w == SIZE_MINIMIZED) { if (cur() && cur()->ctl) ICoreWebView2Controller_put_IsVisible(cur()->ctl, FALSE); }
-        else { if (cur() && cur()->ctl) ICoreWebView2Controller_put_IsVisible(cur()->ctl, TRUE); layout(); }
+        if (w == SIZE_MINIMIZED) minimised();
+        else { if (cur() && cur()->ctl) { memory_level(cur(), 0); ICoreWebView2Controller_put_IsVisible(cur()->ctl, TRUE); } layout(); }
         return 0;
     case WM_MOVE:
         close_panel();
@@ -1464,12 +2044,18 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_dpi = HIWORD(w); make_fonts();
         SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
         layout(); return 0; }
+    case WM_SYSCOMMAND:       /* releasing Alt after Alt+Home etc. must not open the window menu */
+        if ((w & 0xFFF0) == SC_KEYMENU && !l) return 0;
+        break;
+    case WM_ACTIVATE:           /* the other window may have changed the bookmarks */
+        if (LOWORD(w) != WA_INACTIVE && marks_sync()) { layout(); refresh_lists(); }
+        break;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
         paint(dc); EndPaint(h, &ps); return 0; }
     case WM_CTLCOLOREDIT: {
-        COLORREF bg = mode() == M_SIDE ? RGB(42, 46, 59) : mode() == M_TOP ? RGB(27, 30, 40) : RGB(26, 26, 30);
+        COLORREF bg = mode() == M_SIDE ? tint_ref(42, 46, 59) : mode() == M_TOP ? tint_ref(27, 30, 40) : tint_ref(26, 26, 30);
         static COLORREF last;
         if (!g_editBrush || last != bg) { if (g_editBrush) DeleteObject(g_editBrush); g_editBrush = CreateSolidBrush(bg); last = bg; }
         SetBkColor((HDC)w, bg); SetTextColor((HDC)w, RGB(232, 234, 240));
@@ -1492,20 +2078,29 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_down = 0; return 0; }
     case WM_MBUTTONUP: {
         int id = hit(GET_X_LPARAM(l), GET_Y_LPARAM(l));
-        if (id >= BT_TAB && id < BT_TABX) close_tab(id - BT_TAB);
+        if (IS_TAB(id)) close_tab(id - BT_TAB);
+        else if (id >= BT_MARK0 && id - BT_MARK0 < g_markN) open_url(g_mark[id - BT_MARK0].url, 1);
         return 0; }
     case WM_RBUTTONUP: {
         int id = hit(GET_X_LPARAM(l), GET_Y_LPARAM(l));
-        if (id >= BT_TAB && id < BT_TABX) {
+        if (id >= BT_MARK0) mark_menu(id - BT_MARK0);
+        else if (IS_TAB(id)) {
             switch_tab(id - BT_TAB);
             HMENU mn = CreatePopupMenu();
-            AppendMenuW(mn, MF_STRING, CMD_CLOSE, L"Close tab\tCtrl+W");
             AppendMenuW(mn, MF_STRING, CMD_NEW, L"New tab\tCtrl+T");
+            AppendMenuW(mn, MF_STRING, CMD_DUP, L"Duplicate tab");
+            AppendMenuW(mn, MF_STRING, CMD_MARK, L"Bookmark tab\tCtrl+D");
+            AppendMenuW(mn, MF_STRING | (g_closedN ? 0 : MF_GRAYED), CMD_REOPEN, L"Reopen closed tab\tCtrl+Shift+T");
+            AppendMenuW(mn, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(mn, MF_STRING, CMD_CLOSE, L"Close tab\tCtrl+W");
+            AppendMenuW(mn, MF_STRING | (g_count > 1 ? 0 : MF_GRAYED), CMD_OTHERS, L"Close other tabs");
             popup_menu(BT_TAB + g_active, mn);
         } else if (!id && g_theme >= 0) {          /* empty chrome: quick access to the look */
             HMENU mn = CreatePopupMenu();
             if (g_theme == 1) AppendMenuW(mn, MF_STRING | (g_ztabs ? MF_CHECKED : 0), CMD_TOPTABS, L"Tabs on top bar");
-            AppendMenuW(mn, MF_STRING, CMD_CUSTOMISE, L"Customise...");
+            check_item(mn, CMD_BAR, L"Bookmarks bar on websites", g_bar);
+            AppendMenuW(mn, MF_STRING, CMD_MANAGE, L"Manage bookmarks");
+            AppendMenuW(mn, MF_STRING, CMD_SETTINGS, L"Settings\tCtrl+,");
             POINT pt; GetCursorPos(&pt);
             int cmd = TrackPopupMenu(mn, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, NULL);
             DestroyMenu(mn);
@@ -1518,13 +2113,38 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_SETFOCUS:
         if (cur() && cur()->ctl) ICoreWebView2Controller_MoveFocus(cur()->ctl, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
         return 0;
+    case WM_APP_SHOT:
+        save_shot((IStream *)l);
+        return 0;
+    case WM_APP_SAVEAS:
+        ask_downloads();
+        return 0;
     case WM_APP_CMD:
         if (w == CMD_CLOSE && l) close_tab(tab_index((unsigned)l)); else command((int)w);
         return 0;
-    case WM_TIMER:
-        trim_tabs(); ini_int(L"blocked", g_total);
+    case WM_TIMER: {
+        trim_tabs();
+        for (int i = 0; i < g_count; i++) if (!g_tabs[i]->loading) hist_add(g_tabs[i]);
+        if (g_restore) session_save();
+        static unsigned long long saved;
+        if (saved != g_total) { saved = g_total; ini_int(L"blocked", g_total); }
+        return 0; }
+    case WM_COPYDATA: {                       /* a second copy was started: show this one */
+        COPYDATASTRUCT *cd = (COPYDATASTRUCT *)l;
+        if (cd->dwData != 0xA17 || cd->cbData < sizeof(wchar_t) || cd->cbData > URL_MAX * sizeof(wchar_t)) break;
+        const wchar_t *u = (const wchar_t *)cd->lpData;
+        if (u[cd->cbData / sizeof(wchar_t) - 1]) break;
+        if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+        SetForegroundWindow(h);
+        if (u[0] && !g_env) copy(g_start, u, URL_MAX);
+        else if (g_theme >= 0 && g_env) new_tab(u[0] ? u : home_url(), 1);
+        return TRUE; }
+    case WM_ENDSESSION:
+        if (w) { session_save(); ini_int(L"blocked", g_total); }
         return 0;
     case WM_DESTROY:
+        for (int i = 0; i < g_count; i++) hist_add(g_tabs[i]);
+        if (g_lastClosed && !g_incog) DeleteFileW(g_sess); else session_save();
         ini_int(L"blocked", g_total);
         for (int i = 0; i < g_count; i++) free_tab(g_tabs[i]);
         g_count = 0; g_active = -1; g_wnd = NULL;
@@ -1544,44 +2164,40 @@ static HRESULT STDMETHODCALLTYPE on_env(Handler *h, HRESULT hr, ICoreWebView2Env
         return S_OK;
     }
     g_env = env; ICoreWebView2Environment_AddRef(env);
-    new_tab(g_theme >= 0 && g_start[0] ? g_start : HOME_URL, 1);
+    int restored = g_theme >= 0 ? session_restore() : 0;
+    if (g_theme >= 0 && g_start[0]) new_tab(g_start, 1);
+    else if (!restored) new_tab(home_url(), 1);
     return S_OK;
 }
 CALLBACK_TYPE(on_env)
 
-/* Microsoft's signed loader is carried inside the exe and unpacked next to the settings. */
+/* Setup puts Microsoft's signed loader next to the program. */
 static HMODULE load_loader(void) {
-    wchar_t path[MAX_PATH]; DWORD len, wrote;
-    const void *data = res(107, &len);
-    swprintf(path, MAX_PATH, L"%ls\\WebView2Loader.dll", g_dir);
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    int same = GetFileAttributesExW(path, GetFileExInfoStandard, &fa) && fa.nFileSizeLow == len;
-    if (same) {                                     /* reuse only if byte-for-byte ours */
-        HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-        BYTE *buf = (BYTE *)malloc(len);
-        same = f != INVALID_HANDLE_VALUE && buf && ReadFile(f, buf, len, &wrote, NULL) && wrote == len && !memcmp(buf, data, len);
-        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
-        free(buf);
-    }
-    if (!same) {
-        HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (f == INVALID_HANDLE_VALUE) return NULL;
-        BOOL ok = WriteFile(f, data, len, &wrote, NULL) && wrote == len;
-        CloseHandle(f);
-        if (!ok) return NULL;
-    }
+    wchar_t path[MAX_PATH];
+    GetModuleFileNameW(NULL, path, MAX_PATH);
+    PathRemoveFileSpecW(path);
+    PathAppendW(path, APP_DLL);
     return LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
 }
 static int start_engine(void) {
     typedef HRESULT (STDAPICALLTYPE *CreateFn)(PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions *,
                                                ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *);
     HMODULE lib = load_loader();
+    if (!lib) {
+        MessageBoxW(g_wnd, L"A file is missing (WebView2Loader.dll).\nRun AntifyBrowser-Setup.exe again to repair.",
+                    APP_NAME, MB_ICONERROR);
+        return 0;
+    }
     CreateFn create = lib ? (CreateFn)(void *)GetProcAddress(lib, "CreateCoreWebView2EnvironmentWithOptions") : NULL;
     HRESULT hr = E_FAIL;
     if (create) {
         wchar_t profile[MAX_PATH];
         swprintf(profile, MAX_PATH, L"%ls\\Profile", g_dir);
-        SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", L"--process-per-site");
+        /* Chosen by the PC's memory, not by a setting: the normal and incognito windows share
+           one engine, which refuses to start a second window with different arguments. */
+        SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", small_pc()
+            ? L"--process-per-site --renderer-process-limit=3 --disable-features=msWebOOUI,msPdfOOUI"
+            : L"--process-per-site");
         ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *h =
             MAKE(CoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, on_env, NULL);
         hr = create(NULL, profile, NULL, h);
@@ -1594,6 +2210,8 @@ static int start_engine(void) {
         ShellExecuteW(NULL, L"open", L"https://developer.microsoft.com/microsoft-edge/webview2/", NULL, NULL, SW_SHOWNORMAL);
     return 0;
 }
+
+#include "uninstall.inc"
 
 static void dark_menus(void) {     /* uxtheme ordinal 135: SetPreferredAppMode(ForceDark) */
     HMODULE ux = LoadLibraryExW(L"uxtheme.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -1608,28 +2226,52 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED))) return 1;
     GpStartup gs = { 1, NULL, 0, 0 }; ULONG_PTR token;
     GdiplusStartup(&token, &gs, NULL);
+    /* switches are matched exactly, so an address can never be mistaken for one */
+    int argc = 0; wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    const wchar_t *arg = NULL, *page = NULL;
+    int remove = 0, quiet = 0;
+    for (int i = 1; argv && i < argc; i++) {
+        if (!wcscmp(argv[i], L"--uninstall")) remove = 1;
+        else if (!wcscmp(argv[i], L"--quiet")) quiet = 1;
+        else if (!wcscmp(argv[i], L"--incognito")) g_incog = 1;
+        else if (!wcscmp(argv[i], L"--settings")) page = HOME_URL L"?page=settings";
+        else if (!wcscmp(argv[i], L"--history")) page = HOME_URL L"?page=history";
+        else if (argv[i][0] != L'-' && !arg) arg = argv[i];
+    }
+    if (remove) return uninstall(quiet);
     load_settings();
-    cache_marks();
-    DWORD blen; g_block = (const uint64_t *)res(106, &blen); g_blockN = blen / 8;
+    if (g_incog && g_theme < 0) g_theme = 0;
+    marks_sync();
+    if (!g_incog) hist_trim();
+    DWORD blen; g_block = (const unsigned char *)res(106, &blen); g_blockN = blen / 5;
     {
         DWORD n; const char *js = (const char *)res(108, &n);
         int w = js ? MultiByteToWideChar(CP_UTF8, 0, js, (int)n, NULL, 0) : 0;
         g_ytScript = w ? (wchar_t *)calloc(w + 1, sizeof(wchar_t)) : NULL;
         if (g_ytScript) MultiByteToWideChar(CP_UTF8, 0, js, (int)n, g_ytScript, w);
     }
-    int argc = 0; wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argv && argc > 1 && argv[1][0] != L'-') {
-        if (wcsstr(argv[1], L"://")) copy(g_start, argv[1], URL_MAX);
-        else if (GetFileAttributesW(argv[1]) != INVALID_FILE_ATTRIBUTES) {
+    if (page) copy(g_start, page, URL_MAX);
+    else if (arg) {
+        if (wcsstr(arg, L"://")) copy(g_start, arg, URL_MAX);
+        else if (GetFileAttributesW(arg) != INVALID_FILE_ATTRIBUTES) {
             wchar_t full[MAX_PATH]; DWORD n = URL_MAX;
-            if (GetFullPathNameW(argv[1], MAX_PATH, full, NULL)) UrlCreateFromPathW(full, g_start, &n, 0);
+            if (GetFullPathNameW(arg, MAX_PATH, full, NULL)) UrlCreateFromPathW(full, g_start, &n, 0);
         }
     }
     LocalFree(argv);
+    const wchar_t *cls = g_incog ? APP_CLASS_PRIVATE : APP_CLASS;
+    HWND other = FindWindowW(cls, NULL);             /* one window of each kind: hand over and leave */
+    if (other) {
+        COPYDATASTRUCT cd = { 0xA17, (DWORD)((wcslen(g_start) + 1) * sizeof(wchar_t)), g_start };
+        DWORD pid = 0; DWORD_PTR taken = 0;
+        GetWindowThreadProcessId(other, &pid);
+        AllowSetForegroundWindow(pid);
+        if (SendMessageTimeoutW(other, WM_COPYDATA, 0, (LPARAM)&cd, SMTO_ABORTIFHUNG, 5000, &taken) && taken) return 0;
+    }
     dark_menus();
 
     WNDCLASSEXW wc = { sizeof wc };
-    wc.lpfnWndProc = wnd_proc; wc.hInstance = inst; wc.lpszClassName = L"AntifyBrowser";
+    wc.lpfnWndProc = wnd_proc; wc.hInstance = inst; wc.lpszClassName = cls;
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     wc.hIconSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
@@ -1656,7 +2298,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     SetWindowPos(g_wnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
     ShowWindow(g_wnd, show);
     layout();
-    SetTimer(g_wnd, 1, 30000, NULL);
+    SetTimer(g_wnd, 1, 15000, NULL);
     if (!start_engine()) return 1;
 
     MSG msg;

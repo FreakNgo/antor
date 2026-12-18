@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Incognito</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:30px 16px;background:radial-gradient(900px 500px at 50% 0,#251a3d,#110d1b 70%) #110d1b;color:#ece8f7;font:14px/1.5 "Segoe UI",system-ui,sans-serif}
+main{width:min(560px,100%);text-align:center}
+svg{width:64px;height:64px;fill:none;stroke:#b794f6;stroke-width:1.3;stroke-linecap:round;stroke-linejoin:round}
+h1{font-size:28px;font-weight:600;margin:10px 0 4px}
+p{color:#a9a1bd;margin:0 0 22px}
+input{width:100%;font:inherit;font-size:15px;color:inherit;background:#1d1630;border:1px solid #3a2d5c;border-radius:99px;padding:12px 20px;outline:0}
+input:focus{border-color:#b794f6}
+.cols{display:flex;flex-wrap:wrap;gap:12px;margin-top:22px;text-align:left}
+.cols div{flex:1;min-width:220px;background:#1a1429;border:1px solid #2d2347;border-radius:14px;padding:14px 16px;color:#a9a1bd;font-size:13px}
+.cols b{display:block;color:#ece8f7;margin-bottom:4px}
+</style>
+<main>
+  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10h18M6 10l1.800-6h8.400L18 10"/><circle cx="7.500" cy="16" r="3"/><circle cx="16.500" cy="16" r="3"/><path d="M10.500 15.500c.8-.8 2.200-.8 3 0"/></svg>
+  <h1>You're incognito</h1>
+  <p>Close this window and what you did in it is forgotten.</p>
+  <form id="f"><input id="q" autocomplete="off" placeholder="Search privately" aria-label="Search"></form>
+  <div class="cols">
+    <div><b>Not saved</b>History, cookies, sign-ins, site data and open tabs. Ad blocking stays on.</div>
+    <div><b>Still visible</b>Files you download and bookmarks you add stay on this PC. Websites, your network and your internet provider can still see your visits.</div>
+  </div>
+</main>
+<script>
+"use strict";
+const host = window.chrome && window.chrome.webview;
+const ENGINES = ["https://www.google.com/search?q=", "https://duckduckgo.com/?q=", "https://www.bing.com/search?q=", "https://search.brave.com/search?q="];
+let engine = 0;
+if (host) {
+  host.addEventListener("message", e => { if ("search" in e.data) engine = e.data.search; });
+  host.postMessage("ready");
+}
+f.onsubmit = e => {
+  e.preventDefault();
+  const v = q.value.trim();
+  if (v) location.href = ENGINES[engine] + encodeURIComponent(v);
+};
+</script>
