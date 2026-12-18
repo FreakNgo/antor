@@ -5,6 +5,7 @@
 102 RCDATA "res/library.html"
 109 RCDATA "res/settings.html"
 110 RCDATA "res/incognito.html"
+111 RCDATA "res/logo.png"
 103 RCDATA "res/forest.jpg"
 104 RCDATA "res/thumb0.jpg"
 105 RCDATA "res/thumb1.jpg"
@@ -43,8 +44,8 @@
 106 RCDATA "res/blocklist.bin"
 108 RCDATA "res/youtube.js"
 1 VERSIONINFO
-FILEVERSION 2,5,0,0
-PRODUCTVERSION 2,5,0,0
+FILEVERSION 2,8,0,0
+PRODUCTVERSION 2,8,0,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -53,11 +54,11 @@ BEGIN
     BLOCK "040904b0"
     BEGIN
       VALUE "CompanyName", "Antify"
-      VALUE "FileDescription", "Antify Browser"
-      VALUE "FileVersion", "2.5.0"
-      VALUE "ProductName", "Antify Browser"
-      VALUE "ProductVersion", "2.5.0"
-      VALUE "OriginalFilename", "AntifyBrowser.exe"
+      VALUE "FileDescription", "Antor"
+      VALUE "FileVersion", "2.8.0.0"
+      VALUE "ProductName", "Antor"
+      VALUE "ProductVersion", "2.8.0.0"
+      VALUE "OriginalFilename", "Antor.exe"
       VALUE "LegalCopyright", "Antify"
     END
   END

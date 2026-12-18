@@ -1,4 +1,4 @@
-/* AntifyBrowser-Setup.exe: a small dark wizard that copies the browser to this PC,
+/* Antor-Setup.exe: a small dark wizard that copies the browser to this PC,
  * adds Start menu / desktop shortcuts and registers it under Settings > Apps.
  * Per user, no administrator rights. "/quiet" installs without any window. */
 #define COBJMACROS
@@ -81,6 +81,8 @@ static int install(void) {
     int had = installed_dir(old);
     step(1);
     close_running_browser();
+    legacy_remove();                                   /* "Antify Browser" 2.6 and older */
+    legacy_move_data();
     int made = SHCreateDirectoryExW(NULL, g_dir, NULL);
     if (made != ERROR_SUCCESS && made != ERROR_ALREADY_EXISTS && made != ERROR_FILE_EXISTS) {
         swprintf(g_error, 400, L"Could not create the folder. Choose another one.");
@@ -88,13 +90,13 @@ static int install(void) {
     }
     step(2);
     if (!write_resource(201, APP_EXE, &size) || !write_resource(202, APP_DLL, &size)) {
-        swprintf(g_error, 400, L"Could not copy the files. Close Antify Browser, check free space and try again.");
+        swprintf(g_error, 400, L"Could not copy the files. Close Antor, check free space and try again.");
         return 0;
     }
     step(3);
     PWSTR local = NULL;                                /* version 1 kept its loader with the settings */
     if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL, &local))) {
-        swprintf(path, MAX_PATH, L"%ls\\AntifyBrowser\\%ls", local, APP_DLL);
+        swprintf(path, MAX_PATH, L"%ls\\Antor\\%ls", local, APP_DLL);
         CoTaskMemFree(local);
         wchar_t same[MAX_PATH];
         swprintf(same, MAX_PATH, L"%ls\\%ls", g_dir, APP_DLL);
@@ -126,6 +128,8 @@ static int install(void) {
         reg_num(k, L"NoRepair", 1);
         RegCloseKey(k);
     }
+    register_browser(path);
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);   /* make Windows redraw cached icons */
     step(5);
     return 1;
 }
@@ -168,17 +172,17 @@ static void paint(HDC out) {
     fill(dc, 0, 0, S(160), c.bottom, RGB(15, 16, 20));
     HICON ic = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(1), IMAGE_ICON, S(64), S(64), 0);
     if (ic) { DrawIconEx(dc, S(48), S(40), ic, S(64), S(64), 0, NULL, DI_NORMAL); DestroyIcon(ic); }
-    say(dc, L"Antify\nBrowser", 0, S(116), S(160), S(60), g_bold, RGB(235, 237, 242), DT_CENTER);
+    say(dc, L"Antor", 0, S(114), S(160), S(36), g_head, RGB(235, 237, 242), DT_CENTER);
     say(dc, L"Version " APP_VERSION, 0, c.bottom - S(34), S(160), S(20), g_font, RGB(110, 114, 126), DT_CENTER);
     int x = S(188), w = c.right - S(216), foot = c.bottom - S(52);
     g_hits = 0;
-    const wchar_t *head = g_page == P_WELCOME ? (g_update ? L"Update Antify Browser" : L"Welcome")
+    const wchar_t *head = g_page == P_WELCOME ? (g_update ? L"Update Antor" : L"Welcome")
                         : g_page == P_OPTIONS ? L"Choose your options"
                         : g_page == P_WORKING ? L"Installing..." : g_error[0] ? L"Setup did not finish" : L"You're all set";
     say(dc, head, x, S(28), w, S(36), g_head, RGB(245, 246, 250), DT_SINGLELINE);
     if (g_page == P_WELCOME) {
         say(dc, g_update ? L"A copy is already installed. Setup will replace it and keep your bookmarks, history and settings."
-                         : L"Setup will copy Antify Browser to this PC and add it to the Start menu.\n\nAfter that you can delete this setup file. The browser keeps working.",
+                         : L"Setup will copy Antor to this PC and add it to the Start menu.\n\nAfter that you can delete this setup file. The browser keeps working.",
             x, S(78), w, S(110), g_font, RGB(185, 188, 198), DT_WORDBREAK);
         say(dc, L"Installs for your account only. No administrator password needed.", x, S(200), w, S(40), g_font, RGB(120, 124, 136), DT_WORDBREAK);
         button(dc, H_NEXT, L"Next", c.right - S(120), foot, S(100), 1);
@@ -190,7 +194,7 @@ static void paint(HDC out) {
         button(dc, H_CHANGE, L"Change", x + w - S(84), S(102), S(84), 0);
         check(dc, H_START, L"Add to the Start menu", x, S(156), g_start);
         check(dc, H_DESK, L"Add a desktop shortcut", x, S(188), g_desk);
-        check(dc, H_LAUNCH, L"Open Antify Browser when finished", x, S(220), g_launch);
+        check(dc, H_LAUNCH, L"Open Antor when finished", x, S(220), g_launch);
         button(dc, H_NEXT, g_update ? L"Update" : L"Install", c.right - S(120), foot, S(100), 1);
         button(dc, H_BACK, L"Back", c.right - S(228), foot, S(100), 0);
         button(dc, H_CANCEL, L"Cancel", c.right - S(336), foot, S(100), 0);
@@ -200,7 +204,7 @@ static void paint(HDC out) {
         fill(dc, x, S(142), w, S(8), RGB(38, 40, 47));
         fill(dc, x, S(142), w * g_step / 5, S(8), RGB(79, 140, 255));
     } else {
-        say(dc, g_error[0] ? g_error : L"Antify Browser is installed. Find it in the Start menu by searching \"Antify\".\n\nYou can now delete the setup file.\n\nTo remove the browser later, use Windows Settings > Apps.",
+        say(dc, g_error[0] ? g_error : L"Antor is installed. Find it in the Start menu by searching \"Antor\".\n\nYou can now delete the setup file.\n\nTo remove the browser later, use Windows Settings > Apps.",
             x, S(78), w, S(150), g_font, RGB(185, 188, 198), DT_WORDBREAK);
         button(dc, H_NEXT, g_error[0] ? L"Close" : L"Finish", c.right - S(120), foot, S(100), 1);
     }
@@ -209,14 +213,14 @@ static void paint(HDC out) {
 }
 static void choose_folder(void) {
     BROWSEINFOW bi = { 0 };
-    bi.hwndOwner = g_wnd; bi.lpszTitle = L"Where should Antify Browser go?";
+    bi.hwndOwner = g_wnd; bi.lpszTitle = L"Where should Antor go?";
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
     PIDLIST_ABSOLUTE pid = SHBrowseForFolderW(&bi);
     wchar_t p[MAX_PATH];
     if (pid && SHGetPathFromIDListW(pid, p)) {
         PathRemoveBackslashW(p);
-        if (!_wcsicmp(PathFindFileNameW(p), L"AntifyBrowser")) swprintf(g_dir, MAX_PATH, L"%ls", p);
-        else if (wcslen(p) < MAX_PATH - 40) swprintf(g_dir, MAX_PATH, L"%ls\\AntifyBrowser", p);
+        if (!_wcsicmp(PathFindFileNameW(p), L"Antor")) swprintf(g_dir, MAX_PATH, L"%ls", p);
+        else if (wcslen(p) < MAX_PATH - 40) swprintf(g_dir, MAX_PATH, L"%ls\\Antor", p);
     }
     if (pid) CoTaskMemFree(pid);
 }
@@ -284,8 +288,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     if (!g_update) {
         PWSTR base = NULL;
         if (FAILED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL, &base))) return 1;
-        swprintf(g_dir, MAX_PATH, L"%ls\\Programs\\AntifyBrowser", base);
+        swprintf(g_dir, MAX_PATH, L"%ls\\Programs\\Antor", base);
         CoTaskMemFree(base);
+        if (legacy_installed()) { g_update = 1; g_desk = legacy_desktop_link(); }   /* upgrading from "Antify Browser" */
     } else {                                           /* keep the choice made last time */
         wchar_t link[MAX_PATH];
         shortcut_path(&FOLDERID_Desktop, link);
@@ -294,7 +299,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     if (wcsstr(cmd, L"/quiet")) return install() ? 0 : 1;
 
     WNDCLASSEXW wc = { sizeof wc };
-    wc.lpfnWndProc = proc; wc.hInstance = inst; wc.lpszClassName = L"AntifySetup";
+    wc.lpfnWndProc = proc; wc.hInstance = inst; wc.lpszClassName = L"AntorSetup";
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     RegisterClassExW(&wc);
@@ -305,7 +310,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     RECT r = { 0, 0, S(600), S(340) };
     AdjustWindowRect(&r, style, FALSE);
     int w = r.right - r.left, h = r.bottom - r.top;
-    g_wnd = CreateWindowExW(0, wc.lpszClassName, L"Antify Browser Setup", style,
+    g_wnd = CreateWindowExW(0, wc.lpszClassName, L"Antor Setup", style,
                             (GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2, w, h,
                             NULL, NULL, inst, NULL);
     BOOL dark = TRUE; DwmSetWindowAttribute(g_wnd, 20, &dark, sizeof dark);

@@ -30,11 +30,19 @@ h2{font-size:12px;color:var(--dim);font-weight:600;margin:20px 4px 6px}
 form{display:none;gap:8px;flex-wrap:wrap;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:14px}
 form.open{display:flex}
 form input{flex:1;min-width:200px;background:var(--bg)}
+.prog{height:4px;border-radius:99px;background:var(--line);overflow:hidden;margin-top:5px}
+.prog i{display:block;height:100%;width:0;background:var(--accent);transition:width .3s}
+.prog.wait i{width:40%;animation:slide 1.2s linear infinite}
+.paused .prog i,.bad .prog i{background:var(--dim)}
+@keyframes slide{from{margin-left:-40%}to{margin-left:100%}}
+.dl .name{display:block}
+.dl.gone .name{text-decoration:line-through;color:var(--dim)}
+.btns{display:flex;gap:2px;flex:none}
 .empty{color:var(--dim);padding:30px 4px;text-align:center}
 [hidden]{display:none!important}
 </style>
 <main>
-  <nav><a href="?page=bookmarks" id="n-bookmarks">Bookmarks</a><a href="?page=history" id="n-history">History</a></nav>
+  <nav><a href="?page=bookmarks" id="n-bookmarks">Bookmarks</a><a href="?page=history" id="n-history">History</a><a href="?page=downloads" id="n-downloads">Downloads</a></nav>
   <div class="bar">
     <input id="q" type="search" placeholder="Search" autocomplete="off" aria-label="Search">
     <button id="add" class="primary">Add bookmark</button>
@@ -43,6 +51,7 @@ form input{flex:1;min-width:200px;background:var(--bg)}
     <button id="keep">Keep history: on</button>
     <button id="clear">Clear history</button>
     <button id="wipe">Clear browsing data</button>
+    <button id="done">Clear finished</button>
     <input type="file" id="file" accept=".html,.htm" hidden>
   </div>
   <form id="edit">
@@ -59,12 +68,13 @@ const $ = id => document.getElementById(id);
 const host = window.chrome && window.chrome.webview;
 const send = (...parts) => host && host.postMessage(parts.join("\n"));
 const params = new URLSearchParams(location.search);
-const page = params.get("page") === "history" ? "history" : "bookmarks";
+const page = ["history", "downloads"].includes(params.get("page")) ? params.get("page") : "bookmarks";
 const ACCENTS = ["#4f8cff", "#34c38f", "#a78bfa", "#f59e5b", "#e8eaf0"];
 const TONES = ["#4f8cff", "#34c38f", "#a78bfa", "#f59e5b", "#e5637a", "#38bdf8"];
 let items = [], keep = true, editing = "", pendingEdit = params.get("edit"), confirmClear = false;
 
-document.title = page === "history" ? "History" : "Bookmarks";
+document.title = { history: "History", downloads: "Downloads", bookmarks: "Bookmarks" }[page];
+$("done").hidden = page !== "downloads";
 $("n-" + page).className = "on";
 for (const id of ["add", "import", "export"]) $(id).hidden = page !== "bookmarks";
 for (const id of ["keep", "clear", "wipe"]) $(id).hidden = page !== "history";
@@ -103,7 +113,78 @@ function row([url, title, when]) {
   r.append(x);
   return r;
 }
+/* ---- downloads: rows are updated in place so buttons keep working while progress moves ---- */
+const rows = new Map(), seen = new Map();
+const KB = ["B", "KB", "MB", "GB", "TB"];
+function size(n) { let i = 0; while (n >= 1024 && i < 4) { n /= 1024; i++; } return (n >= 100 || !i ? Math.round(n) : n.toFixed(1)) + " " + KB[i]; }
+function span(sec) { return sec < 90 ? Math.max(1, Math.round(sec)) + " sec" : sec < 5400 ? Math.round(sec / 60) + " min" : (sec / 3600).toFixed(1) + " h"; }
+function dlRow(id) {
+  const r = el("div", "row dl"), tile = el("span", "tile"), a = el("div"), name = el("b", "name"), info = el("small"), bar = el("div", "prog"), btns = el("div", "btns");
+  bar.append(el("i")); a.style.flex = "1"; a.style.minWidth = 0; a.append(name, info, bar); r.append(tile, a, btns);
+  r.parts = { tile, name, info, bar, btns }; r.dataset.id = id; r.dataset.shape = "";
+  return r;
+}
+function dlButton(label, what, id, title) {
+  const b = el("button", "act", label); b.title = title || label; b.setAttribute("aria-label", title || label);
+  b.onclick = () => send("dl", what, id); return b;
+}
+function dlUpdate(r, [id, nm, url, total, got, state, when, exists, folder]) {
+  const p = r.parts, now = performance.now(), prev = seen.get(id);
+  let speed = prev && prev.state === 0 ? prev.speed : 0;
+  if (state === 0 && prev && now - prev.t > 150 && got >= prev.got) speed = .6 * speed + .4 * ((got - prev.got) / ((now - prev.t) / 1000));
+  seen.set(id, { got: got, t: prev && now - prev.t <= 150 ? prev.t : now, state, speed: state === 0 ? speed : 0 });
+  if (prev && now - prev.t <= 150) seen.get(id).got = prev.got;
+  const ext = (nm.split(".").pop() || "?").slice(0, 4).toUpperCase();
+  p.tile.textContent = nm.includes(".") ? ext : "FILE"; p.tile.style.background = tone(ext); p.tile.style.fontSize = "9px"; p.tile.style.width = "34px";
+  p.name.textContent = nm; r.title = url; r.dataset.search = (nm + " " + url).toLowerCase();
+  const pct = total ? Math.min(100, got / total * 100) : 0, when_ = new Date(when * 1000);
+  const stamp = when_.toLocaleDateString([], { day: "numeric", month: "short" }) + " " + when_.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  let text;
+  if (state === 0) text = size(got) + (total ? " of " + size(total) : "") + (speed > 1 ? " · " + size(speed) + "/s" : "") + (total && speed > 1 ? " · " + span((total - got) / speed) + " left" : "");
+  else if (state === 1) text = "Paused · " + size(got) + (total ? " of " + size(total) : "");
+  else if (state === 2) text = exists ? "Completed · " + size(total || got) + " · " + stamp : "File moved or deleted · " + stamp;
+  else if (state === 3) text = "Failed · " + size(got) + (total ? " of " + size(total) : "");
+  else text = "Cancelled";
+  p.info.textContent = text;
+  p.bar.hidden = state >= 2 || (state === 3 && !got);
+  p.bar.className = "prog" + (state === 0 && !total ? " wait" : ""); p.bar.firstChild.style.width = state === 0 && !total ? "" : pct + "%";
+  r.className = "row dl" + (state === 1 ? " paused" : state === 3 ? " bad" : "") + (state === 2 && !exists ? " gone" : "");
+  const shape = state + "/" + exists;
+  if (r.dataset.shape !== shape) {            /* buttons only change when the state does */
+    r.dataset.shape = shape; p.btns.replaceChildren();
+    if (state === 0) p.btns.append(dlButton("Pause", "pause", id), dlButton("Cancel", "cancel", id));
+    else if (state === 1) p.btns.append(dlButton("Resume", "resume", id), dlButton("Cancel", "cancel", id));
+    else if (state === 3) p.btns.append(dlButton("Retry", "resume", id), dlButton("✕", "remove", id, "Remove from list"));
+    else {
+      if (state === 2 && exists) p.btns.append(dlButton("Open", "open", id), dlButton("Show in folder", "folder", id));
+      p.btns.append(dlButton("✕", "remove", id, "Remove from list"));
+    }
+  }
+}
+function syncDownloads(list) {
+  const holder = $("list"), want = new Set(list.map(d => d[0]));
+  for (const [id, r] of rows) if (!want.has(id)) { r.remove(); rows.delete(id); seen.delete(id); }
+  let prev = null;
+  for (const d of list) {
+    let r = rows.get(d[0]);
+    if (!r) { r = dlRow(d[0]); rows.set(d[0], r); }
+    dlUpdate(r, d);
+    if (prev ? prev.nextSibling !== r : holder.firstElementChild !== r) holder.insertBefore(r, prev ? prev.nextSibling : holder.firstChild);
+    prev = r;
+  }
+  const empty = holder.querySelector(".empty");
+  if (!list.length && !empty) holder.append(el("div", "empty", "No downloads yet."));
+  else if (list.length && empty) empty.remove();
+  filterDownloads();
+}
+function filterDownloads() {
+  const q = $("q").value.trim().toLowerCase();
+  for (const r of rows.values()) r.hidden = !!q && !r.dataset.search.includes(q);
+}
+$("done").onclick = () => send("dl", "clear");
+
 function render() {
+  if (page === "downloads") { filterDownloads(); return; }
   const q = $("q").value.trim().toLowerCase(), list = $("list"), out = document.createDocumentFragment();
   let last = "", shown = 0;
   for (const it of items) {
@@ -151,7 +232,7 @@ $("export").onclick = () => {
     items.map(([u, t]) => `<dt><a href="${esc(u)}">${esc(t)}</a>\n`).join("") + "</dl><p>\n";
   const a = el("a");
   a.href = URL.createObjectURL(new Blob([html], { type: "text/html" }));
-  a.download = "antify-bookmarks.html";
+  a.download = "antor-bookmarks.html";
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 4000);
 };
@@ -166,7 +247,8 @@ $("wipe").onclick = () => send("data", "clear");
 if (host) {
   host.addEventListener("message", e => {
     const m = e.data;
-    if (m.list === page) {
+    if (m.list === page && page === "downloads") syncDownloads(m.items);
+    else if (m.list === page) {
       items = m.items;
       if (page === "history") { keep = m.keep; $("keep").textContent = "Keep history: " + (keep ? "on" : "off"); }
       render();

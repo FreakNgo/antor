@@ -1,17 +1,17 @@
-# Antify Browser 2.5
+# Antor 2.8.0
 
 Native C (Win32) browser shell on the Microsoft Edge WebView2 engine.
 
 ## Install
-Run `AntifyBrowser-Setup.exe` and follow the wizard. It copies the browser to
-`%LOCALAPPDATA%\Programs\AntifyBrowser` (you can change this), adds a Start menu shortcut
+Run `Antor-Setup.exe` and follow the wizard. It copies the browser to
+`%LOCALAPPDATA%\Programs\Antor` (you can change this), adds a Start menu shortcut
 and, if ticked, a desktop one. No administrator password is needed. The setup file can be
 deleted afterwards.
 
 Running a newer setup file updates in place and keeps your data. Remove the browser from
 Windows Settings > Apps (it asks whether to delete your data too).
 
-`AntifyBrowser-Setup.exe /quiet` installs without showing the wizard.
+`Antor-Setup.exe /quiet` installs without showing the wizard.
 
 ## Keys
 
@@ -60,6 +60,9 @@ engine also shares more of its processes between sites. A minimised window is fr
 loading or playing sound. Most of the memory is the Chromium engine and the websites themselves.
 
 ## Downloads
+The Downloads page (Ctrl+J) shows progress, speed and time left, with Pause, Resume, Cancel, Open and
+Show in folder. Finished downloads are remembered. Closing the browser asks first if one is running.
+Default browser: Settings > Appearance registers the browser with Windows and opens Default apps.
 Each download opens a Save As window, which starts in the folder used last. Turn it off in
 Settings > Tabs and memory to save straight to Downloads.
 
@@ -82,15 +85,24 @@ removes the ad data before the player reads it, and fast-forwards any ad that st
 
 ## Data
 Settings, bookmarks (`bookmarks.txt`), history and the web profile are in
-`%LOCALAPPDATA%\AntifyBrowser`.
+`%LOCALAPPDATA%\Antor`.
 
 ## Build
 `./build.sh` with MinGW-w64 and python3 (cross-builds from Linux). Output:
-`dist/AntifyBrowser-Setup.exe`.
+`dist/Antor-Setup.exe`.
 
 ## Credits
 Block list: StevenBlack/hosts (MIT). Weather: Open-Meteo (CC BY 4.0).
 WebView2 loader and header: Microsoft.
+
+## 2.8.0 efficiency pass
+- A minimised window runs the engine on Windows' efficiency settings and, after 20 seconds, hands its memory back (skipped while loading, playing sound or downloading); both undo when the window returns.
+- The session file is only rewritten when the tabs change, so an idle browser does no disk work.
+- Cast discovery, background model downloads and the translate service are off.
+- See PUBLISHING.md before you share the setup.
+
+## Licence
+MIT, see LICENSE.
 
 ## Licence
 MIT, see LICENSE.

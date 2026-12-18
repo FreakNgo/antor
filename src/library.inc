@@ -68,6 +68,63 @@ static void put_json(Buf *b, const wchar_t *s) {
     put(b, L"\"");
 }
 
+static void each_line(wchar_t *text, void (*fn)(wchar_t *));
+/* ---- downloads: this session's list plus the finished ones from earlier sessions ---- */
+typedef struct {
+    int id, state;                       /* 0 running, 1 paused, 2 done, 3 failed, 4 cancelled */
+    ICoreWebView2DownloadOperation *op;  /* kept while it can still be paused, resumed or cancelled */
+    wchar_t name[260], path[MAX_PATH], url[600];
+    unsigned long long total, got; long long when;
+} Dl;
+#define DL_MAX 300
+static Dl *g_dl[DL_MAX];
+static int g_dlN, g_dlNext = 1;
+static int dl_active(void) { int n = 0; for (int i = 0; i < g_dlN; i++) if (g_dl[i]->state < 2) n++; return n; }
+static Dl *dl_find(int id) { for (int i = 0; i < g_dlN; i++) if (g_dl[i]->id == id) return g_dl[i]; return NULL; }
+static void dl_drop(int i) {
+    if (g_dl[i]->op) ICoreWebView2DownloadOperation_Release(g_dl[i]->op);
+    free(g_dl[i]);
+    memmove(g_dl + i, g_dl + i + 1, (g_dlN - i - 1) * sizeof *g_dl); g_dlN--;
+}
+static Dl *dl_new(void) {
+    if (g_dlN == DL_MAX) { int i = 0; while (i < g_dlN && g_dl[i]->state < 2) i++; if (i == g_dlN) return NULL; dl_drop(i); }
+    Dl *d = (Dl *)calloc(1, sizeof *d);
+    if (!d) return NULL;
+    d->id = g_dlNext++; d->when = (long long)time(NULL);
+    g_dl[g_dlN++] = d;
+    return d;
+}
+static void dl_save(void) {
+    if (g_incog) return;
+    Buf b = { 0 };
+    for (int i = 0; i < g_dlN; i++) {
+        Dl *d = g_dl[i]; wchar_t n[64];
+        if (d->state != 2) continue;
+        swprintf(n, 64, L"\t%llu\t%lld\n", d->total ? d->total : d->got, d->when);
+        wchar_t name[260], path[MAX_PATH], url[600];
+        copy(name, d->name, 260); copy(path, d->path, MAX_PATH); copy(url, d->url, 600);
+        clean(name); clean(path); clean(url);
+        put(&b, name); put(&b, L"\t"); put(&b, path); put(&b, L"\t"); put(&b, url); put(&b, n);
+    }
+    if (b.p) write_text(g_dlFile, b.p, 0); else DeleteFileW(g_dlFile);
+    free(b.p);
+}
+static void dl_line(wchar_t *s) {
+    wchar_t *f[5] = { s }; int k = 1;
+    for (wchar_t *p = s; *p && k < 5; p++) if (*p == L'\t') { *p = 0; f[k++] = p + 1; }
+    if (k < 5) return;
+    Dl *d = dl_new();
+    if (!d) return;
+    copy(d->name, f[0], 260); copy(d->path, f[1], MAX_PATH); copy(d->url, f[2], 600);
+    d->total = d->got = _wcstoui64(f[3], NULL, 10); d->when = _wcstoi64(f[4], NULL, 10); d->state = 2;
+}
+static void dl_load(void) {
+    if (g_incog) return;
+    wchar_t *text = read_text(g_dlFile);
+    each_line(text, dl_line);
+    free(text);
+}
+
 /* ---- bookmarks ---- */
 static int mark_index(const wchar_t *u) {
     for (int i = 0; i < g_markN; i++) if (!wcscmp(g_mark[i].url, u)) return i;
@@ -187,6 +244,16 @@ static void send_list(Tab *t, const wchar_t *name) {
         for (int i = 0; i < g_markN; i++) {
             put(&b, i ? L",[" : L"["); put_json(&b, g_mark[i].url); put(&b, L","); put_json(&b, g_mark[i].title); put(&b, L"]");
         }
+    } else if (!wcscmp(name, L"downloads")) {
+        put(&b, L"{\"list\":\"downloads\",\"items\":[");
+        for (int i = g_dlN - 1; i >= 0; i--) {
+            Dl *d = g_dl[i]; wchar_t n[160], dir[MAX_PATH];
+            copy(dir, d->path, MAX_PATH); PathRemoveFileSpecW(dir);
+            swprintf(n, 160, L"%ls[%d,", i == g_dlN - 1 ? L"" : L",", d->id);
+            put(&b, n); put_json(&b, d->name); put(&b, L","); put_json(&b, d->url);
+            swprintf(n, 160, L",%llu,%llu,%d,%lld,%d,", d->total, d->got, d->state, d->when, d->state == 2 ? PathFileExistsW(d->path) : 1);
+            put(&b, n); put_json(&b, dir); put(&b, L"]");
+        }
     } else if (!wcscmp(name, L"history")) {
         put(&b, g_keepHist ? L"{\"list\":\"history\",\"keep\":true,\"items\":[" : L"{\"list\":\"history\",\"keep\":false,\"items\":[");
         wchar_t *text = read_text(g_hist);
@@ -209,8 +276,8 @@ static void send_list(Tab *t, const wchar_t *name) {
     } else if (!wcscmp(name, L"settings")) {
         wchar_t n[700]; unsigned mem, procs; browser_memory(&mem, &procs);
         swprintf(n, 700, L"{\"list\":\"settings\",\"theme\":%d,\"ztabs\":%d,\"zrail\":%d,\"accent\":%d,\"bar\":%d,\"restore\":%d,"
-                 L"\"autofill\":%d,\"cookies\":%d,\"mem\":%u,\"procs\":%u,\"asksave\":%d,\"lowram\":%d,\"savermin\":%d,\"keephist\":%d,\"adblock\":%d,\"popups\":%d,\"cosmetic\":%d,\"strict\":%d,\"search\":%d,"
-                 L"\"blocked\":%llu,\"version\":", g_theme, g_ztabs, g_zrail, g_accent, g_bar, g_restore, g_autofill, g_cookies, mem, procs, g_askSave, g_lowRam, g_saverMin,
+                 L"\"isdefault\":%d,\"autofill\":%d,\"cookies\":%d,\"mem\":%u,\"procs\":%u,\"asksave\":%d,\"lowram\":%d,\"savermin\":%d,\"keephist\":%d,\"adblock\":%d,\"popups\":%d,\"cosmetic\":%d,\"strict\":%d,\"search\":%d,"
+                 L"\"blocked\":%llu,\"version\":", g_theme, g_ztabs, g_zrail, g_accent, g_bar, g_restore, is_default_browser(), g_autofill, g_cookies, mem, procs, g_askSave, g_lowRam, g_saverMin,
                  g_keepHist, g_adblock, g_popups, g_cosmetic, g_strict, g_search, g_total);
         put(&b, n); put_json(&b, APP_VERSION);
         put(&b, L",\"name\":"); put_json(&b, g_name);
@@ -241,6 +308,7 @@ static void refresh_lists(void) {
         if (!is_home(g_tabs[i]->url)) continue;
         if (wcsstr(g_tabs[i]->url, L"page=bookmarks")) send_list(g_tabs[i], L"bookmarks");
         else if (wcsstr(g_tabs[i]->url, L"page=history")) send_list(g_tabs[i], L"history");
+        else if (wcsstr(g_tabs[i]->url, L"page=downloads")) send_list(g_tabs[i], L"downloads");
         else if (wcsstr(g_tabs[i]->url, L"page=settings")) send_list(g_tabs[i], L"settings");
     }
 }
@@ -257,7 +325,8 @@ static void toggle_mark(void) {
 /* ---- session ---- */
 static void session_save(void) {
     if (!g_count || g_incog) return;
-    if (!g_restore) { DeleteFileW(g_sess); return; }
+    static uint64_t last;                        /* nothing to write when the tabs are the same as last time */
+    if (!g_restore) { DeleteFileW(g_sess); last = 0; return; }
     Buf b = { 0 };
     wchar_t n[16];
     int active = 0, kept = 0;
@@ -271,7 +340,10 @@ static void session_save(void) {
     }
     swprintf(n, 16, L"#%d\n", active);
     put(&b, n);
-    if (b.p) write_text(g_sess, b.p, 0);
+    if (b.p) {
+        uint64_t hash = text_hash(b.p);
+        if (hash != last) { write_text(g_sess, b.p, 0); last = hash; }
+    }
     free(b.p);
 }
 static int g_wantActive;

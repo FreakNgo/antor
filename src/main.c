@@ -1,4 +1,4 @@
-/* Antify Browser - a small native shell around the system WebView2 engine.
+/* Antor - a small native shell around the system WebView2 engine.
  * Plain C / Win32. Chrome (tabs, rail, toolbar) is drawn here; web pages are WebView2. */
 #define COBJMACROS
 #ifndef UNICODE
@@ -14,6 +14,7 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <tlhelp32.h>
+#include <time.h>
 #include <dwmapi.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -103,7 +104,7 @@ static DWORD g_panelClosedAt;
 static HFONT g_title, g_big, g_body, g_bodyBold;
 static unsigned long long g_total;
 static wchar_t g_name[64], g_city[64], g_allow[4096];
-static wchar_t g_dir[MAX_PATH], g_ini[MAX_PATH], g_marks[MAX_PATH], g_hist[MAX_PATH], g_sess[MAX_PATH], g_start[URL_MAX];
+static wchar_t g_dir[MAX_PATH], g_ini[MAX_PATH], g_marks[MAX_PATH], g_hist[MAX_PATH], g_dlFile[MAX_PATH], g_sess[MAX_PATH], g_start[URL_MAX];
 static int g_bar = 1, g_keepHist = 1, g_restore, g_saverMin = 15, g_lowRam, g_askSave = 1, g_autofill = 1, g_cookies = 1, g_search, g_lastClosed;
 static int g_incog;            /* this process is the private window: nothing about it is saved */
 #define CLOSED_MAX 12
@@ -138,6 +139,7 @@ static void command(int cmd);
 static void panel_refresh(void);
 static void sync_scripts(void);
 static void apply_autofill(Tab *t);
+static void page_download(const wchar_t *what, const wchar_t *idText);
 static void browser_memory(unsigned *mb, unsigned *procs);
 static void apply_tracking(Tab *t);
 
@@ -161,14 +163,16 @@ static int small_pc(void) {
 
 static void load_paths(void) {
     PWSTR base = NULL;
+    legacy_move_data();                                /* data of "Antify Browser" 2.6 and older */
     if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL, &base))) {
-        swprintf(g_dir, MAX_PATH, L"%ls\\AntifyBrowser", base);
+        swprintf(g_dir, MAX_PATH, L"%ls\\Antor", base);
         CoTaskMemFree(base);
-    } else copy(g_dir, L".\\AntifyBrowser", MAX_PATH);
+    } else copy(g_dir, L".\\Antor", MAX_PATH);
     swprintf(g_ini, MAX_PATH, L"%ls\\settings.ini", g_dir);
     swprintf(g_marks, MAX_PATH, L"%ls\\bookmarks.txt", g_dir);
     swprintf(g_hist, MAX_PATH, L"%ls\\history.txt", g_dir);
     swprintf(g_sess, MAX_PATH, L"%ls\\session.txt", g_dir);
+    swprintf(g_dlFile, MAX_PATH, L"%ls\\downloads.txt", g_dir);
 }
 static void load_settings(void) {
     load_paths();
@@ -271,6 +275,8 @@ static int should_block(const wchar_t *url, const wchar_t *page, int isDocument)
     /* YouTube breaks playback when requests are refused; youtube.js handles its ads instead */
     if (host_of(page, ph, sizeof ph) && (!strcmp(site_of(ph), "youtube.com") || !strcmp(site_of(ph), "youtube-nocookie.com")))
         return 0;
+    /* Google's own pages (search, sign-in, consent) check that their beacons load; refused ones look like a robot */
+    if (host_of(page, ph, sizeof ph) && !strncmp(site_of(ph), "google.", 7)) return 0;
     if (!isDocument)
         for (size_t i = 0; i < sizeof paths / sizeof *paths; i++) if (wcsstr(url, paths[i])) return 1;
     if (host_of(page, ph, sizeof ph) && !strcmp(site_of(h), site_of(ph))) return 0;  /* first party */
@@ -426,6 +432,7 @@ static HRESULT STDMETHODCALLTYPE on_message(Handler *h, ICoreWebView2 *wv, ICore
         else if (!wcscmp(x, L"clear")) DeleteFileW(g_hist);
         send_list(t, L"history");
     }
+    else if (!wcscmp(msg, L"dl") && x) page_download(x, y);
     else if (!wcscmp(msg, L"data")) PostMessageW(g_wnd, WM_APP_CMD, CMD_CLEAR, 0);
     else if (!wcscmp(msg, L"allow") && x && y && !wcscmp(x, L"del")) { allow_remove(y); refresh_lists(); }
     else if (!wcscmp(msg, L"open") && x) {
@@ -433,6 +440,12 @@ static HRESULT STDMETHODCALLTYPE on_message(Handler *h, ICoreWebView2 *wv, ICore
         else if (!wcscmp(x, L"customise")) PostMessageW(g_wnd, WM_APP_CMD, CMD_CUSTOMISE, 0);
         else if (!wcscmp(x, L"incognito")) PostMessageW(g_wnd, WM_APP_CMD, CMD_INCOGNITO, 0);
         else if (!wcscmp(x, L"data")) ShellExecuteW(g_wnd, L"open", g_dir, NULL, NULL, SW_SHOWNORMAL);
+        else if (!wcscmp(x, L"default")) {         /* list the browser, then let Windows ask the person */
+            wchar_t exe[MAX_PATH];
+            GetModuleFileNameW(NULL, exe, MAX_PATH);
+            register_browser(exe);
+            ShellExecuteW(g_wnd, L"open", L"ms-settings:defaultapps?registeredAppUser=Antor", NULL, NULL, SW_SHOWNORMAL);
+        }
     }
     CoTaskMemFree(msg);
     return S_OK;
@@ -467,11 +480,11 @@ static HRESULT STDMETHODCALLTYPE on_request(Handler *h, ICoreWebView2 *wv, ICore
         static const struct { const wchar_t *path; int id; const wchar_t *type; } files[] = {
             { L"", 101, L"Content-Type: text/html; charset=utf-8\r\nX-Frame-Options: DENY" },
             { L"forest.jpg", 103, L"Content-Type: image/jpeg" }, { L"thumb0.jpg", 104, L"Content-Type: image/jpeg" },
-            { L"thumb1.jpg", 105, L"Content-Type: image/jpeg" } };
+            { L"thumb1.jpg", 105, L"Content-Type: image/jpeg" }, { L"logo.png", 111, L"Content-Type: image/png" } };
         const wchar_t *p = uri + wcslen(HOME_URL);
         size_t n = wcscspn(p, L"?#");
         int found = 0;
-        for (int i = 0; i < 4 && !found; i++)
+        for (int i = 0; i < 5 && !found; i++)
             if (wcslen(files[i].path) == n && !wcsncmp(files[i].path, p, n)) {
                 int id = files[i].id;
                 if (!n && !wcsncmp(p, L"?page=", 6))
@@ -521,11 +534,40 @@ static HRESULT STDMETHODCALLTYPE on_nav_start(Handler *h, ICoreWebView2 *wv, ICo
 }
 CALLBACK_TYPE(on_nav_start)
 
+/* Google sometimes asks busy or shared connections (mobile data, hostels) to prove they are human.
+ * Take the same words to DuckDuckGo instead of stopping the person on a "verify" page. */
+static int google_sorry_fallback(Tab *t) {
+    const wchar_t *u = t->url;
+    if ((wcsncmp(u, L"https://www.google.", 19) && wcsncmp(u, L"https://google.", 15)) || !wcsstr(u, L"/sorry/")) return 0;
+    const wchar_t *c = wcsstr(u, L"continue=");
+    if (!c) return 0;
+    c += 9;
+    size_t n = wcscspn(c, L"&");
+    wchar_t dec[URL_MAX]; size_t o = 0;
+    for (size_t i = 0; i < n && o < URL_MAX - 1; i++) {          /* undo one level of %XX */
+        unsigned v = 0;
+        if (c[i] == L'%' && i + 2 < n && swscanf(c + i + 1, L"%2x", &v) == 1) { dec[o++] = (wchar_t)v; i += 2; }
+        else dec[o++] = c[i];
+    }
+    dec[o] = 0;
+    if (!wcsstr(dec, L"/search?")) return 0;
+    const wchar_t *q = wcsstr(dec, L"?q=");
+    if (!q) q = wcsstr(dec, L"&q=");
+    if (!q) return 0;
+    q += 3;
+    size_t qn = wcscspn(q, L"&");
+    if (!qn || qn > 1500) return 0;
+    wchar_t go[URL_MAX];
+    swprintf(go, URL_MAX, L"https://duckduckgo.com/?q=%.*ls", (int)qn, q);
+    return SUCCEEDED(ICoreWebView2_Navigate(t->wv, go));
+}
+
 static HRESULT STDMETHODCALLTYPE on_nav_done(Handler *h, ICoreWebView2 *wv, ICoreWebView2NavigationCompletedEventArgs *a) {
     Tab *t = tab_by_id(h->ctx); BOOL ok = 0; (void)wv;
     if (t) {
         t->loading = 0;
         ICoreWebView2NavigationCompletedEventArgs_get_IsSuccess(a, &ok);
+        if (ok && google_sorry_fallback(t)) { repaint(); return S_OK; }
         if (ok) hist_add(t); else t->logged = text_hash(t->url);
         repaint();
     }
@@ -734,6 +776,91 @@ static HRESULT STDMETHODCALLTYPE on_failed(Handler *h, ICoreWebView2 *wv, ICoreW
 }
 CALLBACK_TYPE(on_failed)
 
+/* ---- the Downloads page: every download is followed here ---- */
+static int g_dlTimer;
+static void refresh_downloads(void) {
+    for (int i = 0; i < g_count; i++)
+        if (g_tabs[i]->wv && is_home(g_tabs[i]->url) && wcsstr(g_tabs[i]->url, L"page=downloads")) send_list(g_tabs[i], L"downloads");
+}
+static void refresh_downloads_soon(void) {      /* progress arrives often; the page is refreshed a few times a second */
+    if (!g_dlTimer && g_wnd) { g_dlTimer = 1; SetTimer(g_wnd, 2, 400, NULL); }
+}
+static HRESULT STDMETHODCALLTYPE on_dl_bytes(Handler *h, ICoreWebView2DownloadOperation *op, IUnknown *a) {
+    Dl *d = dl_find((int)(INT_PTR)h->ctx); INT64 got = 0, total = 0; (void)a;
+    if (d) {
+        ICoreWebView2DownloadOperation_get_BytesReceived(op, &got); ICoreWebView2DownloadOperation_get_TotalBytesToReceive(op, &total);
+        d->got = got > 0 ? (unsigned long long)got : 0; d->total = total > 0 ? (unsigned long long)total : 0;
+        refresh_downloads_soon();
+    }
+    return S_OK;
+}
+CALLBACK_TYPE(on_dl_bytes)
+static HRESULT STDMETHODCALLTYPE on_dl_state(Handler *h, ICoreWebView2DownloadOperation *op, IUnknown *a) {
+    Dl *d = dl_find((int)(INT_PTR)h->ctx); COREWEBVIEW2_DOWNLOAD_STATE st; (void)a;
+    if (!d || FAILED(ICoreWebView2DownloadOperation_get_State(op, &st))) return S_OK;
+    INT64 got = 0, total = 0;
+    ICoreWebView2DownloadOperation_get_BytesReceived(op, &got); ICoreWebView2DownloadOperation_get_TotalBytesToReceive(op, &total);
+    d->got = got > 0 ? (unsigned long long)got : 0; d->total = total > 0 ? (unsigned long long)total : 0;
+    if (st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED) {
+        d->state = 2; d->when = (long long)time(NULL);
+        if (!d->total) d->total = d->got;
+        ICoreWebView2DownloadOperation_Release(d->op); d->op = NULL;
+        dl_save();
+        if (GetForegroundWindow() != g_wnd) {      /* tell them from the taskbar */
+            FLASHWINFO f = { sizeof f, g_wnd, FLASHW_TRAY | FLASHW_TIMERNOFG, 3, 0 };
+            FlashWindowEx(&f);
+        }
+    } else if (st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED) {
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON why = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE;
+        ICoreWebView2DownloadOperation_get_InterruptReason(op, &why);
+        if (why == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED) d->state = 1;
+        else if (why == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED) {
+            d->state = 4; ICoreWebView2DownloadOperation_Release(d->op); d->op = NULL;
+        } else d->state = 3;
+    } else d->state = 0;
+    refresh_downloads();
+    return S_OK;
+}
+CALLBACK_TYPE(on_dl_state)
+static void track_download(ICoreWebView2DownloadStartingEventArgs *a) {
+    ICoreWebView2DownloadOperation *op = NULL; LPWSTR s = NULL; INT64 n = 0;
+    if (FAILED(ICoreWebView2DownloadStartingEventArgs_get_DownloadOperation(a, &op)) || !op) return;
+    Dl *d = dl_new();
+    if (!d) { ICoreWebView2DownloadOperation_Release(op); return; }
+    d->op = op;
+    if (SUCCEEDED(ICoreWebView2DownloadOperation_get_Uri(op, &s)) && s) take(d->url, 600, s);
+    s = NULL;
+    if (SUCCEEDED(ICoreWebView2DownloadOperation_get_ResultFilePath(op, &s)) && s) take(d->path, MAX_PATH, s);
+    copy(d->name, PathFindFileNameW(d->path), 260);
+    if (SUCCEEDED(ICoreWebView2DownloadOperation_get_TotalBytesToReceive(op, &n)) && n > 0) d->total = (unsigned long long)n;
+    LISTEN(op, ICoreWebView2DownloadOperation_add_BytesReceivedChanged, CoreWebView2BytesReceivedChangedEventHandler, on_dl_bytes, (void *)(INT_PTR)d->id);
+    LISTEN(op, ICoreWebView2DownloadOperation_add_StateChanged, CoreWebView2StateChangedEventHandler, on_dl_state, (void *)(INT_PTR)d->id);
+    refresh_downloads();
+}
+/* buttons on the Downloads page */
+static void page_download(const wchar_t *what, const wchar_t *idText) {
+    int id = _wtoi(idText ? idText : L"");
+    if (!wcscmp(what, L"clear")) {
+        for (int i = g_dlN - 1; i >= 0; i--) if (g_dl[i]->state >= 2) dl_drop(i);
+        dl_save(); refresh_downloads(); return;
+    }
+    Dl *d = dl_find(id);
+    if (!d) return;
+    if (!wcscmp(what, L"pause") && d->op) ICoreWebView2DownloadOperation_Pause(d->op);
+    else if (!wcscmp(what, L"resume") && d->op) ICoreWebView2DownloadOperation_Resume(d->op);
+    else if (!wcscmp(what, L"cancel") && d->op) ICoreWebView2DownloadOperation_Cancel(d->op);
+    else if (!wcscmp(what, L"open") && d->state == 2 && PathFileExistsW(d->path)) ShellExecuteW(g_wnd, L"open", d->path, NULL, NULL, SW_SHOWNORMAL);
+    else if (!wcscmp(what, L"folder")) {
+        wchar_t arg[MAX_PATH + 16], dir[MAX_PATH];
+        if (PathFileExistsW(d->path)) { swprintf(arg, MAX_PATH + 16, L"/select,\"%ls\"", d->path); ShellExecuteW(g_wnd, L"open", L"explorer.exe", arg, NULL, SW_SHOWNORMAL); }
+        else { copy(dir, d->path, MAX_PATH); PathRemoveFileSpecW(dir); if (PathIsDirectoryW(dir)) ShellExecuteW(g_wnd, L"open", dir, NULL, NULL, SW_SHOWNORMAL); }
+    } else if (!wcscmp(what, L"remove")) {
+        if (d->op && d->state < 2) ICoreWebView2DownloadOperation_Cancel(d->op);
+        for (int i = 0; i < g_dlN; i++) if (g_dl[i] == d) { dl_drop(i); break; }
+        dl_save(); refresh_downloads();
+    }
+}
+
 /* ---- "Save As" for downloads. The download waits (deferred) while the window is open. */
 typedef struct SaveAsk {
     ICoreWebView2DownloadStartingEventArgs *args; ICoreWebView2Deferral *wait; struct SaveAsk *next;
@@ -758,7 +885,8 @@ static int to_default_folder(ICoreWebView2 *wv, const wchar_t *path) {
     }
     return yes;
 }
-static void ask_where(SaveAsk *q) {
+static int ask_where(SaveAsk *q) {
+    int accepted = 0;
     wchar_t file[MAX_PATH] = L"", folder[MAX_PATH] = L""; LPWSTR suggested = NULL;
     ICoreWebView2DownloadStartingEventArgs_get_ResultFilePath(q->args, &suggested);
     if (suggested) {
@@ -780,7 +908,9 @@ static void ask_where(SaveAsk *q) {
         ICoreWebView2DownloadStartingEventArgs_put_ResultFilePath(q->args, file);
         PathRemoveFileSpecW(file);
         ini_set(L"savedir", file);
+        accepted = 1;
     } else ICoreWebView2DownloadStartingEventArgs_put_Cancel(q->args, TRUE);
+    return accepted;
 }
 /* One window at a time; downloads that arrive meanwhile wait their turn. */
 static void ask_downloads(void) {
@@ -789,7 +919,7 @@ static void ask_downloads(void) {
     open = 1;
     while (g_asks) {
         SaveAsk *q = g_asks;
-        ask_where(q);
+        if (ask_where(q)) track_download(q->args);
         g_asks = q->next;
         ICoreWebView2Deferral_Complete(q->wait);
         ICoreWebView2Deferral_Release(q->wait);
@@ -801,12 +931,12 @@ static void ask_downloads(void) {
 static HRESULT STDMETHODCALLTYPE on_download(Handler *h, ICoreWebView2 *wv, ICoreWebView2DownloadStartingEventArgs *a) {
     Tab *t = tab_by_id(h->ctx);
     if (t) t->keep = 1;
-    if (!g_askSave) return S_OK;
+    if (!g_askSave) { track_download(a); return S_OK; }
     LPWSTR path = NULL;
     ICoreWebView2DownloadStartingEventArgs_get_ResultFilePath(a, &path);
     int ask = !path || to_default_folder(wv, path);
     CoTaskMemFree(path);
-    if (!ask) return S_OK;
+    if (!ask) { track_download(a); return S_OK; }
     SaveAsk *q = (SaveAsk *)calloc(1, sizeof *q), **end = &g_asks;
     if (!q || FAILED(ICoreWebView2DownloadStartingEventArgs_GetDeferral(a, &q->wait)) || !q->wait) { free(q); return S_OK; }
     q->args = a; ICoreWebView2DownloadStartingEventArgs_AddRef(a);
@@ -837,7 +967,7 @@ static void save_shot(IStream *s) {
     STATSTG st; LARGE_INTEGER z = { 0 };
     wchar_t file[MAX_PATH], dir[MAX_PATH] = L"";
     SYSTEMTIME tm; GetLocalTime(&tm);
-    swprintf(file, MAX_PATH, L"Antify screenshot %04d-%02d-%02d %02d-%02d-%02d.png", tm.wYear, tm.wMonth, tm.wDay, tm.wHour, tm.wMinute, tm.wSecond);
+    swprintf(file, MAX_PATH, L"Antor screenshot %04d-%02d-%02d %02d-%02d-%02d.png", tm.wYear, tm.wMonth, tm.wDay, tm.wHour, tm.wMinute, tm.wSecond);
     GetPrivateProfileStringW(L"app", L"shotdir", L"", dir, MAX_PATH, g_ini);
     if (!dir[0] || !PathIsDirectoryW(dir)) {
         PWSTR pics = NULL;
@@ -861,6 +991,26 @@ static void save_shot(IStream *s) {
     IStream_Release(s);
 }
 
+/* This program and every engine process it started (children, grandchildren...). */
+enum { MAXP = 512 };
+static int tree_pids(DWORD *out, int max) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    static DWORD pid[MAXP], par[MAXP]; int n = 0;
+    PROCESSENTRY32W e = { sizeof e };
+    for (BOOL ok = Process32FirstW(snap, &e); ok && n < MAXP; ok = Process32NextW(snap, &e)) { pid[n] = e.th32ProcessID; par[n] = e.th32ParentProcessID; n++; }
+    CloseHandle(snap);
+    char in[MAXP] = { 0 };
+    for (int i = 0; i < n; i++) if (pid[i] == GetCurrentProcessId()) in[i] = 1;
+    for (int again = 1; again;) {
+        again = 0;
+        for (int i = 0; i < n; i++) if (!in[i]) for (int j = 0; j < n; j++) if (in[j] && par[i] == pid[j] && pid[i] != pid[j]) { in[i] = 1; again = 1; break; }
+    }
+    int c = 0;
+    for (int i = 0; i < n && c < max; i++) if (in[i]) out[c++] = pid[i];
+    return c;
+}
+
 /* Memory used by this window: the browser and every engine process it started. */
 typedef struct { DWORD cb, faults; SIZE_T peak, ws, a, b, c, d, pf, peakpf, priv, privws; ULONGLONG shared; } MEMCOUNTERS2;
 static void browser_memory(unsigned *mb, unsigned *procs) {
@@ -868,22 +1018,10 @@ static void browser_memory(unsigned *mb, unsigned *procs) {
     static InfoFn info; static int looked;
     if (!looked) { looked = 1; HMODULE k = GetModuleHandleW(L"kernel32.dll"); if (k) info = (InfoFn)(void *)GetProcAddress(k, "K32GetProcessMemoryInfo"); }
     *mb = 0; *procs = 0;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE || !info) { if (snap != INVALID_HANDLE_VALUE) CloseHandle(snap); return; }
-    enum { MAXP = 512 };
-    static DWORD pid[MAXP], par[MAXP]; int n = 0;
-    PROCESSENTRY32W e = { sizeof e };
-    for (BOOL ok = Process32FirstW(snap, &e); ok && n < MAXP; ok = Process32NextW(snap, &e)) { pid[n] = e.th32ProcessID; par[n] = e.th32ParentProcessID; n++; }
-    CloseHandle(snap);
-    char in[MAXP] = { 0 };
-    for (int i = 0; i < n; i++) if (pid[i] == GetCurrentProcessId()) in[i] = 1;
-    for (int again = 1; again;) {            /* children, grandchildren... */
-        again = 0;
-        for (int i = 0; i < n; i++) if (!in[i]) for (int j = 0; j < n; j++) if (in[j] && par[i] == pid[j] && pid[i] != pid[j]) { in[i] = 1; again = 1; break; }
-    }
+    static DWORD pid[MAXP];
+    int n = info ? tree_pids(pid, MAXP) : 0;
     unsigned long long total = 0;
     for (int i = 0; i < n; i++) {
-        if (!in[i]) continue;
         HANDLE h = pid[i] == GetCurrentProcessId() ? GetCurrentProcess() : OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid[i]);
         if (!h) continue;
         MEMCOUNTERS2 m = { sizeof m };
@@ -1179,6 +1317,53 @@ static void minimised(void) {
     if (!t->loading && !playing_audio(t)) freeze_tab(t);
 }
 
+/* A window left minimised hands its memory back and asks Windows to run the engine on its
+ * efficiency settings (EcoQoS): lower clocks, efficiency cores. Nothing changes while anything
+ * is loading, playing sound or downloading. Both are undone the moment the window comes back. */
+static int busy_somewhere(void) {
+    if (dl_active()) return 1;
+    for (int i = 0; i < g_count; i++) if (g_tabs[i]->loading || (g_tabs[i]->wv && playing_audio(g_tabs[i]))) return 1;
+    return 0;
+}
+static void power_tree(int low) {
+    typedef BOOL (WINAPI *SetInfoFn)(HANDLE, int, LPVOID, DWORD);
+    static SetInfoFn setinfo; static int looked;
+    if (!looked) { looked = 1; HMODULE k = GetModuleHandleW(L"kernel32.dll"); if (k) setinfo = (SetInfoFn)(void *)GetProcAddress(k, "SetProcessInformation"); }
+    if (!setinfo) return;
+    struct { ULONG version, control, state; } st = { 1, low ? 1 : 0, low ? 1 : 0 };   /* 1 = ProcessPowerThrottling, execution speed */
+    static DWORD pid[MAXP];
+    int n = tree_pids(pid, MAXP);
+    for (int i = 0; i < n; i++) {
+        HANDLE h = pid[i] == GetCurrentProcessId() ? GetCurrentProcess() : OpenProcess(PROCESS_SET_INFORMATION, FALSE, pid[i]);
+        if (!h) continue;
+        setinfo(h, 4, &st, sizeof st);
+        if (h != GetCurrentProcess()) CloseHandle(h);
+    }
+}
+static void trim_memory(void) {
+    typedef BOOL (WINAPI *EmptyFn)(HANDLE);
+    static EmptyFn empty; static int looked;
+    if (!looked) { looked = 1; HMODULE k = GetModuleHandleW(L"kernel32.dll"); if (k) empty = (EmptyFn)(void *)GetProcAddress(k, "K32EmptyWorkingSet"); }
+    if (!empty) return;
+    static DWORD pid[MAXP];
+    int n = tree_pids(pid, MAXP);
+    for (int i = 0; i < n; i++) {
+        HANDLE h = pid[i] == GetCurrentProcessId() ? GetCurrentProcess() : OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, FALSE, pid[i]);
+        if (!h) continue;
+        empty(h);
+        if (h != GetCurrentProcess()) CloseHandle(h);
+    }
+}
+static int g_eco;
+static void window_hidden(void) {
+    if (!busy_somewhere()) { power_tree(1); g_eco = 1; }
+    SetTimer(g_wnd, 3, 20000, NULL);
+}
+static void window_back(void) {
+    KillTimer(g_wnd, 3);
+    if (g_eco) { power_tree(0); g_eco = 0; }
+}
+
 /* ------------------------------------------------------------------ address bar */
 static void go(const wchar_t *in) {
     Tab *t = cur();
@@ -1231,11 +1416,123 @@ static LRESULT CALLBACK edit_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 /* ------------------------------------------------------------------ menus and commands */
+/* ---- menus drawn in the browser's own flat style instead of the old Windows look ---- */
+typedef struct { wchar_t text[120], key[40]; int sep, off, check, popup, gutter; } MenuItem;
+static HFONT g_menuFont;
+static HBRUSH g_menuBrush;
+#define MENU_BG RGB(24, 26, 33)
+static void style_menu(HMENU m) {
+    int n = GetMenuItemCount(m), gutter = 0;
+    if (!g_menuBrush) g_menuBrush = CreateSolidBrush(MENU_BG);
+    for (int i = 0; i < n; i++) {
+        MENUITEMINFOW q = { sizeof q, MIIM_STATE };
+        if (GetMenuItemInfoW(m, i, TRUE, &q) && (q.fState & MFS_CHECKED)) gutter = 1;
+    }
+    for (int i = 0; i < n; i++) {
+        wchar_t buf[200] = L"";
+        MENUITEMINFOW mi = { sizeof mi, MIIM_FTYPE | MIIM_STATE | MIIM_SUBMENU | MIIM_STRING };
+        mi.dwTypeData = buf; mi.cch = 199;
+        if (!GetMenuItemInfoW(m, i, TRUE, &mi)) continue;
+        MenuItem *it = (MenuItem *)calloc(1, sizeof *it);
+        if (!it) continue;
+        it->sep = (mi.fType & MFT_SEPARATOR) != 0;
+        it->off = (mi.fState & (MFS_GRAYED | MFS_DISABLED)) != 0;
+        it->check = (mi.fState & MFS_CHECKED) != 0;
+        it->popup = mi.hSubMenu != NULL;
+        it->gutter = gutter;
+        wchar_t *tab = wcschr(buf, L'\t');
+        if (tab) { *tab = 0; copy(it->key, tab + 1, 40); }
+        copy(it->text, buf, 120);
+        MENUITEMINFOW set = { sizeof set, MIIM_FTYPE | MIIM_DATA | MIIM_STATE };
+        set.fType = MFT_OWNERDRAW;
+        set.fState = (mi.fState & ~MFS_CHECKED) | (it->sep ? MFS_DISABLED : 0);
+        set.dwItemData = (ULONG_PTR)it;
+        SetMenuItemInfoW(m, i, TRUE, &set);
+        if (mi.hSubMenu) style_menu(mi.hSubMenu);
+    }
+    MENUINFO info = { sizeof info, MIM_BACKGROUND | MIM_APPLYTOSUBMENUS, 0, 0, g_menuBrush };
+    SetMenuInfo(m, &info);
+}
+static void free_menu_items(HMENU m) {
+    int n = GetMenuItemCount(m);
+    for (int i = 0; i < n; i++) {
+        MENUITEMINFOW mi = { sizeof mi, MIIM_DATA | MIIM_SUBMENU };
+        if (!GetMenuItemInfoW(m, i, TRUE, &mi)) continue;
+        if (mi.hSubMenu) free_menu_items(mi.hSubMenu);
+        free((void *)mi.dwItemData);
+    }
+}
+static int track_menu(HMENU m, int x, int y) {
+    if (g_menuFont) DeleteObject(g_menuFont);
+    g_menuFont = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    style_menu(m);
+    int c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, g_wnd, NULL);
+    free_menu_items(m);
+    return c;
+}
+static LRESULT menu_measure(HWND h, MEASUREITEMSTRUCT *mi) {
+    MenuItem *it = (MenuItem *)mi->itemData;
+    if (!it) return FALSE;
+    if (it->sep) { mi->itemWidth = S(10); mi->itemHeight = S(11); return TRUE; }
+    HDC dc = GetDC(h); HFONT old = (HFONT)SelectObject(dc, g_menuFont);
+    SIZE a = { 0, 0 }, k = { 0, 0 };
+    GetTextExtentPoint32W(dc, it->text, (int)wcslen(it->text), &a);
+    if (it->key[0]) GetTextExtentPoint32W(dc, it->key, (int)wcslen(it->key), &k);
+    SelectObject(dc, old); ReleaseDC(h, dc);
+    mi->itemWidth = S(16) + (it->gutter ? S(24) : 0) + a.cx + (it->key[0] ? S(36) + k.cx : 0) + (it->popup ? S(30) : S(16)) - GetSystemMetrics(SM_CXMENUCHECK);
+    mi->itemHeight = S(34);
+    return TRUE;
+}
+static LRESULT menu_draw(DRAWITEMSTRUCT *d) {
+    MenuItem *it = (MenuItem *)d->itemData;
+    if (!it) return FALSE;
+    HDC dc = d->hDC; RECT r = d->rcItem;
+    HBRUSH bg = CreateSolidBrush(MENU_BG);
+    FillRect(dc, &r, bg); DeleteObject(bg);
+    if (it->sep) {
+        RECT ln = { r.left + S(12), (r.top + r.bottom) / 2, r.right - S(12), (r.top + r.bottom) / 2 + 1 };
+        HBRUSH lb = CreateSolidBrush(RGB(46, 49, 60)); FillRect(dc, &ln, lb); DeleteObject(lb);
+        return TRUE;
+    }
+    if ((d->itemState & ODS_SELECTED) && !it->off) {
+        HBRUSH hb = CreateSolidBrush(RGB(45, 49, 64));
+        HGDIOBJ ob = SelectObject(dc, hb), op = SelectObject(dc, GetStockObject(NULL_PEN));
+        RoundRect(dc, r.left + S(5), r.top + S(2), r.right - S(4), r.bottom - S(1), S(9), S(9));
+        SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(hb);
+    }
+    HFONT old = (HFONT)SelectObject(dc, g_menuFont);
+    SetBkMode(dc, TRANSPARENT);
+    COLORREF fg = it->off ? RGB(98, 102, 116) : RGB(232, 234, 240);
+    int mid = (r.top + r.bottom) / 2, tx = r.left + S(16) + (it->gutter ? S(24) : 0);
+    if (it->check) {
+        HPEN pen = CreatePen(PS_SOLID, S(2) > 2 ? S(2) : 2, RGB(110, 160, 255)); HGDIOBJ o = SelectObject(dc, pen);
+        int x = r.left + S(15);
+        MoveToEx(dc, x, mid, NULL); LineTo(dc, x + S(4), mid + S(4)); LineTo(dc, x + S(11), mid - S(4));
+        SelectObject(dc, o); DeleteObject(pen);
+    }
+    RECT tr = { tx, r.top, r.right - S(12), r.bottom };
+    SetTextColor(dc, fg);
+    DrawTextW(dc, it->text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (it->key[0]) {
+        RECT kr = { r.left, r.top, r.right - S(16), r.bottom };
+        SetTextColor(dc, it->off ? RGB(88, 92, 105) : RGB(135, 140, 156));
+        DrawTextW(dc, it->key, -1, &kr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    if (it->popup) {
+        HPEN pen = CreatePen(PS_SOLID, 2, fg); HGDIOBJ o = SelectObject(dc, pen);
+        int x = r.right - S(20);
+        MoveToEx(dc, x, mid - S(4), NULL); LineTo(dc, x + S(4), mid); LineTo(dc, x, mid + S(4));
+        SelectObject(dc, o); DeleteObject(pen);
+    }
+    SelectObject(dc, old);
+    return TRUE;
+}
+
 static void popup_menu(int btn, HMENU m) {
     POINT p = { 0, 0 };
     for (int i = 0; i < g_btnN; i++) if (g_btn[i].id == btn) { p.x = g_btn[i].r.left; p.y = g_btn[i].r.bottom + S(4); }
     ClientToScreen(g_wnd, &p);
-    int c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, g_wnd, NULL);
+    int c = track_menu(m, p.x, p.y);
     DestroyMenu(m);
     if (c) command(c);
 }
@@ -1284,7 +1581,11 @@ static void main_menu(void) {
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)bm, L"Bookmarks");
     AppendMenuW(m, MF_STRING, CMD_HISTORY, L"History\tCtrl+H");
-    AppendMenuW(m, MF_STRING, CMD_DOWNLOADS, L"Downloads\tCtrl+J");
+    {
+        wchar_t dn[64]; int act = dl_active();
+        if (act) swprintf(dn, 64, L"Downloads (%d active)\tCtrl+J", act); else copy(dn, L"Downloads\tCtrl+J", 64);
+        AppendMenuW(m, MF_STRING, CMD_DOWNLOADS, dn);
+    }
     AppendMenuW(m, MF_STRING, CMD_SHOT, L"Save screenshot\tCtrl+Shift+S");
     AppendMenuW(m, MF_STRING, CMD_FULL, L"Full screen\tF11");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
@@ -1315,7 +1616,7 @@ static void mark_menu(int i) {
     AppendMenuW(m, MF_STRING, 3, L"Edit...");
     AppendMenuW(m, MF_STRING, 4, L"Delete");
     POINT p; GetCursorPos(&p);
-    int c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, g_wnd, NULL);
+    int c = track_menu(m, p.x, p.y);
     DestroyMenu(m);
     if (i >= g_markN) return;
     if (c == 1) open_url(g_mark[i].url, 0);
@@ -1412,15 +1713,10 @@ static void command(int c) {
     case CMD_OTHERS:
         for (int i = g_count - 1; i >= 0; i--) if (g_tabs[i] != t) close_tab(i);
         break;
-    case CMD_DOWNLOADS: {
-        ICoreWebView2_9 *w9 = NULL;
-        if (t && t->wv && SUCCEEDED(ICoreWebView2_QueryInterface(t->wv, &IID_ICoreWebView2_9, (void **)&w9)) && w9) {
-            ICoreWebView2_9_OpenDefaultDownloadDialog(w9); ICoreWebView2_9_Release(w9);
-        }
-        break; }
+    case CMD_DOWNLOADS: open_page(L"?page=downloads"); break;
     case CMD_SHOT: take_shot(); break;
     case CMD_ABOUT:
-        MessageBoxW(g_wnd, L"Antify Browser " APP_VERSION L"\n\nNative C shell on the Microsoft Edge WebView2 engine.\n"
+        MessageBoxW(g_wnd, L"Antor " APP_VERSION L"\n\nNative C shell on the Microsoft Edge WebView2 engine.\n"
             L"Block list: StevenBlack/hosts (MIT).\nWeather: Open-Meteo.com (CC BY 4.0).",
             L"About", MB_OK); break;
     case CMD_EXIT: PostMessageW(g_wnd, WM_CLOSE, 0, 0); break;
@@ -1949,7 +2245,7 @@ static void open_panel(void) {
     int w = S(330), x = p.x - w;
     if (x < mi.rcWork.left + S(8)) x = mi.rcWork.left + S(8);
     if (x + w > mi.rcWork.right - S(8)) x = mi.rcWork.right - S(8) - w;
-    g_panel = CreateWindowExW(WS_EX_TOOLWINDOW, L"AntifyShields", L"Shields", WS_POPUP, x, p.y, w, panel_height(),
+    g_panel = CreateWindowExW(WS_EX_TOOLWINDOW, L"AntorShields", L"Shields", WS_POPUP, x, p.y, w, panel_height(),
                               g_wnd, NULL, g_inst, NULL);
     if (!g_panel) return;
     panel_round();
@@ -2032,8 +2328,8 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0; }
     case WM_SIZE:
         close_panel();
-        if (w == SIZE_MINIMIZED) minimised();
-        else { if (cur() && cur()->ctl) { memory_level(cur(), 0); ICoreWebView2Controller_put_IsVisible(cur()->ctl, TRUE); } layout(); }
+        if (w == SIZE_MINIMIZED) { minimised(); window_hidden(); }
+        else { window_back(); if (cur() && cur()->ctl) { memory_level(cur(), 0); ICoreWebView2Controller_put_IsVisible(cur()->ctl, TRUE); } layout(); }
         return 0;
     case WM_MOVE:
         close_panel();
@@ -2081,6 +2377,12 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (IS_TAB(id)) close_tab(id - BT_TAB);
         else if (id >= BT_MARK0 && id - BT_MARK0 < g_markN) open_url(g_mark[id - BT_MARK0].url, 1);
         return 0; }
+    case WM_MEASUREITEM:
+        if (((MEASUREITEMSTRUCT *)l)->CtlType == ODT_MENU) return menu_measure(h, (MEASUREITEMSTRUCT *)l);
+        break;
+    case WM_DRAWITEM:
+        if (((DRAWITEMSTRUCT *)l)->CtlType == ODT_MENU) return menu_draw((DRAWITEMSTRUCT *)l);
+        break;
     case WM_RBUTTONUP: {
         int id = hit(GET_X_LPARAM(l), GET_Y_LPARAM(l));
         if (id >= BT_MARK0) mark_menu(id - BT_MARK0);
@@ -2102,7 +2404,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             AppendMenuW(mn, MF_STRING, CMD_MANAGE, L"Manage bookmarks");
             AppendMenuW(mn, MF_STRING, CMD_SETTINGS, L"Settings\tCtrl+,");
             POINT pt; GetCursorPos(&pt);
-            int cmd = TrackPopupMenu(mn, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, NULL);
+            int cmd = track_menu(mn, pt.x, pt.y);
             DestroyMenu(mn);
             if (cmd) command(cmd);
         }
@@ -2122,7 +2424,12 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_APP_CMD:
         if (w == CMD_CLOSE && l) close_tab(tab_index((unsigned)l)); else command((int)w);
         return 0;
+    case WM_CLOSE:
+        if (l != 0xA17 && dl_active() && MessageBoxW(h, L"A download is still running. Quit and stop it?", APP_NAME, MB_YESNO | MB_ICONQUESTION) != IDYES) return 0;
+        break;
     case WM_TIMER: {
+        if (w == 2) { KillTimer(h, 2); g_dlTimer = 0; refresh_downloads(); return 0; }
+        if (w == 3) { KillTimer(h, 3); if (IsIconic(h) && !busy_somewhere()) { power_tree(1); g_eco = 1; trim_memory(); } return 0; }
         trim_tabs();
         for (int i = 0; i < g_count; i++) if (!g_tabs[i]->loading) hist_add(g_tabs[i]);
         if (g_restore) session_save();
@@ -2143,6 +2450,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w) { session_save(); ini_int(L"blocked", g_total); }
         return 0;
     case WM_DESTROY:
+        while (g_dlN) dl_drop(0);
         for (int i = 0; i < g_count; i++) hist_add(g_tabs[i]);
         if (g_lastClosed && !g_incog) DeleteFileW(g_sess); else session_save();
         ini_int(L"blocked", g_total);
@@ -2184,7 +2492,7 @@ static int start_engine(void) {
                                                ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *);
     HMODULE lib = load_loader();
     if (!lib) {
-        MessageBoxW(g_wnd, L"A file is missing (WebView2Loader.dll).\nRun AntifyBrowser-Setup.exe again to repair.",
+        MessageBoxW(g_wnd, L"A file is missing (WebView2Loader.dll).\nRun Antor-Setup.exe again to repair.",
                     APP_NAME, MB_ICONERROR);
         return 0;
     }
@@ -2196,15 +2504,17 @@ static int start_engine(void) {
         /* Chosen by the PC's memory, not by a setting: the normal and incognito windows share
            one engine, which refuses to start a second window with different arguments. */
         SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", small_pc()
-            ? L"--process-per-site --renderer-process-limit=3 --disable-features=msWebOOUI,msPdfOOUI"
-            : L"--process-per-site");
+            ? L"--process-per-site --renderer-process-limit=4 --enable-features=ParallelDownloading,BackForwardCache "
+              L"--disable-features=msWebOOUI,msPdfOOUI,MediaRouter,OptimizationHints,Translate"
+            : L"--process-per-site --enable-features=ParallelDownloading,BackForwardCache "
+              L"--disable-features=MediaRouter,OptimizationHints,Translate");
         ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *h =
             MAKE(CoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, on_env, NULL);
         hr = create(NULL, profile, NULL, h);
         ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Release(h);
     }
     if (SUCCEEDED(hr)) return 1;
-    if (MessageBoxW(g_wnd, L"Antify Browser needs the free Microsoft Edge WebView2 Runtime "
+    if (MessageBoxW(g_wnd, L"Antor needs the free Microsoft Edge WebView2 Runtime "
                     L"(already part of Windows 11 and most Windows 10 PCs).\n\nOpen the download page?",
                     APP_NAME, MB_YESNO | MB_ICONINFORMATION) == IDYES)
         ShellExecuteW(NULL, L"open", L"https://developer.microsoft.com/microsoft-edge/webview2/", NULL, NULL, SW_SHOWNORMAL);
@@ -2243,6 +2553,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     if (g_incog && g_theme < 0) g_theme = 0;
     marks_sync();
     if (!g_incog) hist_trim();
+    dl_load();
     DWORD blen; g_block = (const unsigned char *)res(106, &blen); g_blockN = blen / 5;
     {
         DWORD n; const char *js = (const char *)res(108, &n);
@@ -2277,7 +2588,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     wc.hIconSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     RegisterClassExW(&wc);
     WNDCLASSEXW pc = { sizeof pc };
-    pc.style = CS_DROPSHADOW; pc.lpfnWndProc = panel_proc; pc.hInstance = inst; pc.lpszClassName = L"AntifyShields";
+    pc.style = CS_DROPSHADOW; pc.lpfnWndProc = panel_proc; pc.hInstance = inst; pc.lpszClassName = L"AntorShields";
     pc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     RegisterClassExW(&pc);
     HDC screen = GetDC(NULL); g_dpi = GetDeviceCaps(screen, LOGPIXELSX); ReleaseDC(NULL, screen);

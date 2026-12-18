@@ -93,7 +93,19 @@ function seg(key, options) {
 const action = (label, fn) => el("button", { class: "act", onclick: fn }, label);
 
 /* ---- sections ---- */
-function appearance() {
+function defaultBrowser() {
+  const btn = action("Make default", () => send("open", "default")), r = row("Default browser", "", btn);
+  const note = r.querySelector("small");
+  updaters.push(() => {
+    btn.textContent = S.isdefault ? "Windows settings" : "Make default";
+    note.textContent = S.isdefault ? "Antor opens links from other apps" :
+      "Windows asks you to confirm: pick Antor in the list that opens";
+  });
+  const c = card(r); c.style.marginBottom = "18px";
+  return c;
+}
+function appearance() { return [defaultBrowser(), ...appearanceMain()]; }
+function appearanceMain() {
   const themes = el("div", { class: "themes" });
   ["Minimal", "Zen Forest"].forEach((name, i) => {
     const b = el("button", { class: "theme", onclick: () => send("theme", i) },
@@ -158,7 +170,7 @@ function memory() {
       seg("savermin", [[0, "Never"], [5, "5 min"], [15, "15 min"], [30, "30 min"], [60, "1 hour"]])),
     row("On startup", "What you see when the browser opens", seg("restore", [[0, "New Tab page"], [1, "My last tabs"]])),
     toggleRow("Ask where to save downloads", "Opens a Save As window for each file", "asksave"),
-    row("Downloads", "See the files you have downloaded", action("Open list", () => send("open", "downloads"))))];
+    row("Downloads", "See, pause and open your downloads", action("Open list", () => send("open", "downloads"))))];
 }
 let memorySection = { hidden: true };
 function you() {
@@ -181,8 +193,9 @@ function keys() {
 function about() {
   const version = el("small");
   updaters.push(() => version.textContent = "Version " + S.version);
-  const info = row("Antify Browser", "", action("Open data folder", () => send("open", "data")));
+  const info = row("Antor", "", action("Open data folder", () => send("open", "data")));
   info.querySelector("small").replaceWith(version);
+  info.prepend(el("img", { src: "logo.png", width: 40, height: 40, alt: "", style: "border-radius:22%;flex:none" }));
   return [card(info, row("Credits", "Block list: StevenBlack/hosts (MIT). Weather: Open-Meteo.com (CC BY 4.0). Engine: Microsoft Edge WebView2."))];
 }
 
