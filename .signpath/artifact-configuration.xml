@@ -1,7 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" />
+  </parameters>
   <zip-file>
-    <pe-file path="Antor-Setup.exe">
+    <!-- SignPath Foundation rule: product name and product version must be set and enforced -->
+    <pe-file path="Antor-Setup.exe" product-name="Antor" product-version="${version}">
       <authenticode-sign/>
     </pe-file>
   </zip-file>

@@ -126,7 +126,7 @@ WebView2 loader and header: Microsoft.
 - Cast discovery, background model downloads and the translate service are off.
 - See PUBLISHING.md before you share the setup.
 
-## Code signing
+## Code signing policy
 Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
 See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md), [PRIVACY.md](PRIVACY.md) and [SECURITY.md](SECURITY.md).
 Until signing is active, Windows SmartScreen may warn on first run (More info > Run anyway). Verify the
