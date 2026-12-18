@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>New Tab</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#0b0c0f;color:#fff;
+  font-family:"Nunito","Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;user-select:none}
+button,input{font:inherit;color:inherit}
+button{background:none;border:0;cursor:pointer}
+.hidden{display:none!important}
+.bg{position:fixed;inset:0;background-position:center;background-size:cover}
+
+/* ---------- Orbital Dashboard ---------- */
+#orbital,#zen{height:100%}
+#orbital .bg{background-image:url(space.jpg);filter:brightness(.66)}
+#orbital .center{position:relative;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding-top:2vh}
+#greet{font-size:clamp(24px,5.6vh,46px);font-weight:300;display:flex;align-items:center;gap:14px;text-shadow:0 2px 14px #000a}
+#greet svg{width:.9em;height:.9em}
+#quote{margin-top:6px;font-style:italic;font-size:clamp(12px,2vh,16px);opacity:.8;text-shadow:0 1px 8px #000}
+#clock12{margin:3.2vh 0 3.4vh;font-size:clamp(48px,13vh,112px);font-weight:200;line-height:1;text-shadow:0 2px 22px #0009;font-variant-numeric:tabular-nums}
+.search{display:flex;align-items:center;width:min(440px,86vw);height:46px;border-radius:24px;background:#ffffff17;border:1px solid #ffffff1c;backdrop-filter:blur(14px);padding:0 9px 0 20px}
+.search:focus-within{background:#ffffff26;border-color:#ffffff50}
+.search input{flex:1;background:none;border:0;outline:0;font-size:14px}
+.search input::placeholder{color:#ffffff90}
+.search button{width:30px;height:30px;border-radius:50%;background:#fff;color:#222;display:grid;place-items:center}
+.search button img{width:18px;height:18px}
+.grid{margin-top:4vh;display:grid;grid-template-columns:repeat(6,56px);gap:12px}
+.tile{width:56px;height:62px;border-radius:14px;background:#ffffff14;border:1px solid #ffffff12;backdrop-filter:blur(10px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;text-decoration:none;color:#fff;transition:transform .12s,background .12s}
+.tile:hover{transform:translateY(-3px);background:#ffffff2a}
+.ic{width:26px;height:26px;border-radius:7px;background:#fff;display:grid;place-items:center;overflow:hidden;color:#222;font-weight:700;font-size:13px}
+.ic img{width:20px;height:20px}
+.tile span:last-child{font-size:9px;max-width:52px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:.92}
+#weather{position:fixed;top:14px;right:14px;width:190px;border-radius:16px;background:#14161bc4;border:1px solid #ffffff14;backdrop-filter:blur(14px);padding:12px 14px;cursor:pointer}
+.row{display:flex;justify-content:space-between;align-items:center}
+#wcity{font-size:12px;font-weight:600;max-width:110px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#wtime{font-size:10px;opacity:.6}
+.now{display:flex;align-items:center;gap:12px;margin:10px 2px}
+.now svg{width:28px;height:28px}
+#wtemp{font-size:22px;line-height:1.1}
+#wwind{font-size:10px;opacity:.65}
+#wdays{display:flex;justify-content:space-between;text-align:center;font-size:10px;border-top:1px solid #ffffff14;padding-top:8px}
+#wdays svg{width:20px;height:20px;display:block;margin:3px auto}
+
+/* ---------- Zen Forest ---------- */
+#zen .bg{background-image:url(forest.jpg);filter:brightness(.72) saturate(.85)}
+#dot{position:fixed;left:0;right:0;top:47%;transform:translateY(-50%);text-align:center;font-size:clamp(64px,19vh,170px);font-weight:600;letter-spacing:-.01em;font-family:"Product Sans","Outfit","Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;text-shadow:0 4px 30px #0008}
+#zw{position:fixed;left:24px;bottom:52px;cursor:pointer;text-shadow:0 2px 10px #000b}
+#zwt{font-size:clamp(22px,4.6vh,36px);font-weight:400;line-height:1.15}
+#zwc{font-size:14px;font-weight:600}
+.zs{position:fixed;left:24px;bottom:14px;width:min(320px,60vw);height:28px;background:none;border:0;outline:0;font-size:12px;border-bottom:1px solid transparent}
+.zs::placeholder{color:#ffffff55}
+.zs:focus{border-color:#ffffff40}
+
+#gear{position:fixed;right:16px;bottom:16px;width:36px;height:36px;border-radius:50%;background:#ffffff18;backdrop-filter:blur(8px);display:grid;place-items:center;opacity:.8}
+#gear:hover{opacity:1}
+#gear svg{width:18px;height:18px}
+
+/* ---------- Setup + settings ---------- */
+#setup{position:fixed;inset:0;overflow:auto;background:radial-gradient(ellipse at 50% 0,#1b2030,#0b0c0f 70%);display:flex}
+.wrap{margin:auto;padding:28px;text-align:center;width:min(860px,100%)}
+.wrap h1{font-weight:300;font-size:34px}
+.wrap>p{opacity:.6;margin:6px 0 24px;font-size:14px}
+.cards{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+@media(max-width:620px){.cards{grid-template-columns:1fr}}
+.card{border:2px solid #ffffff18;border-radius:16px;padding:10px;background:#ffffff08;text-align:left;transition:.15s}
+.card:hover{border-color:#ffffff50;transform:translateY(-3px)}
+.card.sel{border-color:#6ea8ff;background:#6ea8ff14}
+.card img{width:100%;aspect-ratio:16/10;object-fit:cover;border-radius:9px;display:block}
+.card b{display:block;margin:12px 4px 2px;font-size:15px}
+.card small{display:block;margin:0 4px 4px;opacity:.6;font-size:12px}
+.fields{display:flex;gap:12px;justify-content:center;margin:22px 0 18px;flex-wrap:wrap}
+.field{background:#ffffff0d;border:1px solid #ffffff20;border-radius:10px;padding:10px 14px;width:240px;outline:0;font-size:13px}
+.field:focus{border-color:#6ea8ff}
+.primary{background:#4f8cff;border-radius:22px;padding:11px 34px;font-weight:600;font-size:14px}
+.primary:hover{background:#6a9eff}
+#modal{position:fixed;inset:0;background:#0008;display:grid;place-items:center;z-index:9}
+.box{width:min(340px,92vw);background:#181a20;border:1px solid #ffffff20;border-radius:16px;padding:20px}
+.box h2{font-size:16px;font-weight:600;margin-bottom:14px}
+.box label{display:block;font-size:11px;opacity:.6;margin:10px 0 4px}
+.box .field{width:100%}
+.box .row{margin-top:18px;gap:8px}
+.ghost{border:1px solid #ffffff28;border-radius:18px;padding:8px 14px;font-size:12px}
+.ghost:hover{background:#ffffff14}
+</style>
+</head>
+<body>
+
+<div id="setup" class="hidden">
+  <div class="wrap">
+    <h1>Choose your look</h1>
+    <p>Pick a theme to get started. You can switch any time from the toolbar.</p>
+    <div class="cards">
+      <button class="card sel" data-theme="0"><img src="thumb0.jpg" alt="Orbital Dashboard preview"><b>Orbital Dashboard</b><small>Top tab bar, Earth view, clock, search, weather and quick links</small></button>
+      <button class="card" data-theme="1"><img src="thumb1.jpg" alt="Zen Forest preview"><b>Zen Forest</b><small>Side tab rail, slim address bar, forest, large clock and weather</small></button>
+    </div>
+    <div class="fields">
+      <input class="field" id="sname" maxlength="40" placeholder="Your name (optional)">
+      <input class="field" id="scity" maxlength="60" placeholder="City for weather (optional)">
+    </div>
+    <button class="primary" id="start">Start browsing</button>
+  </div>
+</div>
+
+<div id="orbital" class="hidden">
+  <div class="bg" id="bg0"></div>
+  <div id="weather" title="Change city">
+    <div class="row"><span id="wcity">Set your city</span><span id="wtime"></span></div>
+    <div class="now"><span id="wicon"></span><div><div id="wtemp">--°C</div><div id="wwind">click to set up</div></div></div>
+    <div id="wdays"></div>
+  </div>
+  <div class="center">
+    <div id="greet"><span id="gtext"></span><span id="gicon"></span></div>
+    <div id="quote"></div>
+    <div id="clock12"></div>
+    <form class="search">
+      <input placeholder="Search with Google" autocomplete="off">
+      <button type="submit" aria-label="Search"><img src="https://www.google.com/s2/favicons?domain=google.com&sz=64" alt="" onerror="this.parentNode.textContent='→';this.remove()"></button>
+    </form>
+    <div class="grid" id="grid"></div>
+  </div>
+</div>
+
+<div id="zen" class="hidden">
+  <div class="bg" id="bg1"></div>
+  <div id="dot"></div>
+  <div id="zw" title="Change city"><div id="zwt">--°</div><div id="zwc">Set your city</div></div>
+  <form class="zsearch"><input class="zs" placeholder="Search the web..." autocomplete="off"></form>
+</div>
+
+<button id="gear" class="hidden" title="Settings" aria-label="Settings">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/><circle cx="12" cy="12" r="6.6"/></svg>
+</button>
+
+<div id="modal" class="hidden"><div class="box" id="box"></div></div>
+
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+const host = window.chrome && window.chrome.webview;
+const send = (...a) => host && host.postMessage(a.join("\n"));
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
+};
+let cfg = { theme: -1, name: "", city: "" };
+let weatherFor = null;
+
+/* ---- clock, greeting, quote ---- */
+const QUOTES = ["Don't wait for opportunity. Create it.", "Small steps every day add up.", "Done is better than perfect.",
+  "Stay curious.", "Focus on the next right thing.", "Make it simple, then make it good.", "Start where you are."];
+const SUN = '<circle cx="12" cy="12" r="4.5"/><path d="M12 1.5v3M12 19.5v3M1.5 12h3M19.5 12h3M4.6 4.6l2.1 2.1M17.3 17.3l2.1 2.1M4.6 19.4l2.1-2.1M17.3 6.7l2.1-2.1"/>';
+const MOON = '<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/>';
+const svg = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+function tick() {
+  const d = new Date(), h = d.getHours(), m = String(d.getMinutes()).padStart(2, "0");
+  const t12 = `${h % 12 || 12}:${m} ${h < 12 ? "AM" : "PM"}`;
+  const part = h < 5 ? "Night" : h < 12 ? "Morning" : h < 17 ? "Afternoon" : h < 21 ? "Evening" : "Night";
+  $("#clock12").textContent = t12;
+  $("#wtime").textContent = t12;
+  $("#dot").textContent = `${h % 12 || 12}.${m}`;
+  $("#gtext").textContent = (part === "Night" ? "Good Night" : "Good " + part) + (cfg.name ? ", " + cfg.name : "");
+  const icon = svg(h >= 6 && h < 19 ? SUN : MOON);
+  if ($("#gicon").dataset.i !== icon) { $("#gicon").innerHTML = icon; $("#gicon").dataset.i = icon; }
+  $("#quote").textContent = `"${QUOTES[Math.floor(Date.now() / 864e5) % QUOTES.length]}"`;
+}
+
+/* ---- weather (Open-Meteo, no key) ---- */
+const CLOUD = '<path d="M7 18h10.5a3.75 3.75 0 0 0 .4-7.48A6 6 0 0 0 6.3 9.6 4.25 4.25 0 0 0 7 18z"/>';
+function sky(code) {
+  if (code === 0) return ["Clear", SUN];
+  if (code <= 2) return ["Partly cloudy", CLOUD];
+  if (code === 3) return ["Cloudy", CLOUD];
+  if (code <= 48) return ["Fog", '<path d="M4 9h16M3 13h18M5 17h14"/>'];
+  if (code <= 67 || (code >= 80 && code <= 82)) return ["Rain", CLOUD + '<path d="M9 20l-1 2.5M13 20l-1 2.5M17 20l-1 2.5"/>'];
+  if (code <= 86) return ["Snow", CLOUD + '<path d="M9 21h.01M13 22h.01M17 21h.01"/>'];
+  return ["Storm", CLOUD + '<path d="M13 14l-3 5h4l-2 4"/>'];
+}
+async function weather() {
+  const city = cfg.city.trim();
+  if (!city) {
+    $("#wcity").textContent = $("#zwc").textContent = "Set your city";
+    $("#wtemp").textContent = "--°C"; $("#zwt").textContent = "--°";
+    $("#wwind").textContent = "click to set up"; $("#wdays").innerHTML = ""; $("#wicon").innerHTML = svg(CLOUD);
+    return;
+  }
+  let w = store.get("weather", null);
+  if (!w || w.city !== city || Date.now() - w.at > 18e5) {
+    try {
+      const g = await (await fetch("https://geocoding-api.open-meteo.com/v1/search?count=1&name=" + encodeURIComponent(city))).json();
+      if (!g.results) { $("#wcity").textContent = $("#zwc").textContent = city; $("#wwind").textContent = "city not found"; return; }
+      const p = g.results[0];
+      const f = await (await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${p.latitude}&longitude=${p.longitude}&current=temperature_2m,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=3&timezone=auto`)).json();
+      w = { city, name: p.name, at: Date.now(), f };
+      store.set("weather", w);
+    } catch (e) { if (!w || w.city !== city) { $("#wwind").textContent = "offline"; return; } }
+  }
+  if (cfg.city.trim() !== city) return;
+  const c = w.f.current, d = w.f.daily, [label, icon] = sky(c.weather_code);
+  $("#wcity").textContent = $("#zwc").textContent = w.name;
+  $("#wtemp").textContent = Math.round(c.temperature_2m) + "°C";
+  $("#zwt").textContent = Math.round(c.temperature_2m) + "° " + label;
+  $("#wwind").textContent = Math.round(c.wind_speed_10m) + " km/h";
+  $("#wicon").innerHTML = svg(icon);
+  $("#wdays").innerHTML = d.time.map((t, i) =>
+    `<div>${new Date(t + "T12:00").toLocaleDateString("en", { weekday: "short" })}${svg(sky(d.weather_code[i])[1])}${Math.round(d.temperature_2m_min[i])}°/${Math.round(d.temperature_2m_max[i])}°</div>`).join("");
+}
+
+/* ---- quick links ---- */
+const DEFAULT_LINKS = [["Wix", "https://www.wix.com"], ["Netflix", "https://www.netflix.com"], ["YouTube", "https://www.youtube.com"],
+  ["X", "https://x.com"], ["Facebook", "https://www.facebook.com"], ["Spotify", "https://open.spotify.com"],
+  ["LinkedIn", "https://www.linkedin.com"], ["GitHub", "https://github.com"], ["Reddit", "https://www.reddit.com"],
+  ["Apple", "https://www.apple.com"], ["Twitch", "https://www.twitch.tv"], ["Antify", "https://antifyportfolio.vercel.app"]];
+let links = store.get("links", DEFAULT_LINKS);
+function grid() {
+  const g = $("#grid"); g.textContent = "";
+  links.forEach(([name, url], i) => {
+    const a = document.createElement("a"); a.className = "tile"; a.href = url; a.title = name + " (right-click to edit)";
+    const ic = document.createElement("span"); ic.className = "ic";
+    const img = new Image();
+    try { img.src = "https://www.google.com/s2/favicons?sz=64&domain=" + new URL(url).hostname; } catch (e) {}
+    img.alt = ""; img.onerror = () => { img.remove(); ic.textContent = name[0].toUpperCase(); };
+    ic.append(img);
+    const t = document.createElement("span"); t.textContent = name;
+    a.append(ic, t);
+    a.oncontextmenu = e => { e.preventDefault(); editLink(i); };
+    g.append(a);
+  });
+}
+
+/* ---- dialogs ---- */
+function dialog(title, fields, extras, onSave) {
+  const box = $("#box"); box.textContent = "";
+  const h = document.createElement("h2"); h.textContent = title; box.append(h);
+  const inputs = fields.map(([label, value]) => {
+    const l = document.createElement("label"); l.textContent = label;
+    const i = document.createElement("input"); i.className = "field"; i.value = value;
+    box.append(l, i); return i;
+  });
+  const mk = (text, cls, fn) => { const b = document.createElement("button"); b.textContent = text; b.className = cls; b.onclick = fn; return b; };
+  const ex = document.createElement("div"); ex.className = "row"; ex.style.flexWrap = "wrap"; ex.style.justifyContent = "flex-start";
+  extras.forEach(([t, fn]) => ex.append(mk(t, "ghost", fn)));
+  if (extras.length) box.append(ex);
+  const row = document.createElement("div"); row.className = "row"; row.style.justifyContent = "flex-end";
+  row.append(mk("Cancel", "ghost", close), mk("Save", "primary", () => { onSave(inputs.map(i => i.value.trim())); close(); }));
+  box.append(row);
+  $("#modal").classList.remove("hidden");
+  inputs[0] && inputs[0].focus();
+}
+function close() { $("#modal").classList.add("hidden"); }
+addEventListener("keydown", e => { if (e.key === "Escape") close(); });
+function normal(u) { return /^https?:\/\//i.test(u) ? u : "https://" + u; }
+function editLink(i) {
+  dialog("Edit quick link", [["Name", links[i][0]], ["Address", links[i][1]]],
+    [["Restore default links", () => { links = DEFAULT_LINKS; store.set("links", links); grid(); close(); }]],
+    ([n, u]) => { if (n && u) { links = links.slice(); links[i] = [n, normal(u)]; store.set("links", links); grid(); } });
+}
+function wallpaper() {
+  const f = document.createElement("input"); f.type = "file"; f.accept = "image/*";
+  f.onchange = () => {
+    const img = new Image();
+    img.onload = () => {
+      const k = Math.min(1, 1920 / img.width), c = document.createElement("canvas");
+      c.width = img.width * k; c.height = img.height * k;
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      if (!store.set("wall" + cfg.theme, c.toDataURL("image/jpeg", .82))) alert("That picture is too large to keep.");
+      paintWall(); URL.revokeObjectURL(img.src);
+    };
+    img.src = URL.createObjectURL(f.files[0]);
+  };
+  f.click();
+}
+function paintWall() {
+  [0, 1].forEach(t => { const w = store.get("wall" + t, null); $("#bg" + t).style.backgroundImage = w ? `url(${w})` : ""; });
+}
+function settings() {
+  dialog("Settings", [["Your name", cfg.name], ["City for weather", cfg.city]], [
+    [cfg.theme === 0 ? "Switch to Zen Forest" : "Switch to Orbital", () => { close(); send("theme", cfg.theme === 0 ? 1 : 0); }],
+    ["Theme chooser", () => { close(); picked = cfg.theme; show("setup"); }],
+    ["My own wallpaper", () => { close(); wallpaper(); }],
+    ["Default wallpaper", () => { close(); try { localStorage.removeItem("wall" + cfg.theme); } catch (e) {} paintWall(); }]
+  ], ([n, c]) => { cfg.name = n.slice(0, 40); cfg.city = c.slice(0, 60); send("profile", cfg.name, cfg.city); tick(); weather(); });
+}
+
+/* ---- view switching ---- */
+let picked = 0;
+function show(which) {
+  $("#setup").classList.toggle("hidden", which !== "setup");
+  $("#orbital").classList.toggle("hidden", which !== 0);
+  $("#zen").classList.toggle("hidden", which !== 1);
+  $("#gear").classList.toggle("hidden", which === "setup");
+  if (which === "setup") {
+    $("#sname").value = cfg.name; $("#scity").value = cfg.city;
+    document.querySelectorAll(".card").forEach(c => c.classList.toggle("sel", +c.dataset.theme === Math.max(picked, 0)));
+  }
+  document.title = which === "setup" ? "Welcome" : "New Tab";
+}
+function apply(c) {
+  cfg = c; tick(); paintWall();
+  if (cfg.theme < 0 || location.search === "?setup") { picked = Math.max(cfg.theme, 0); show("setup"); }
+  else { show(cfg.theme); weather(); }
+}
+document.querySelectorAll(".card").forEach(c => c.onclick = () => {
+  picked = +c.dataset.theme;
+  document.querySelectorAll(".card").forEach(o => o.classList.toggle("sel", o === c));
+});
+$("#start").onclick = () => {
+  cfg.name = $("#sname").value.trim(); cfg.city = $("#scity").value.trim(); cfg.theme = Math.max(picked, 0);
+  if (location.search === "?setup") history.replaceState(null, "", location.pathname);
+  send("profile", cfg.name, cfg.city); send("theme", cfg.theme); apply(cfg);
+};
+document.querySelectorAll("form").forEach(f => f.onsubmit = e => {
+  e.preventDefault();
+  const q = f.querySelector("input").value.trim();
+  if (q) location.href = "https://www.google.com/search?q=" + encodeURIComponent(q);
+});
+$("#gear").onclick = settings;
+$("#weather").onclick = $("#zw").onclick = settings;
+$("#modal").onclick = e => { if (e.target.id === "modal") close(); };
+grid();
+setInterval(tick, 1000);
+setInterval(() => { if (!document.hidden && cfg.theme >= 0) weather(); }, 18e5);
+
+if (host) {
+  host.addEventListener("message", e => apply(e.data));
+  send("ready");
+} else {
+  /* design preview outside the browser */
+  const q = new URLSearchParams(location.search);
+  apply({ theme: +(q.get("theme") ?? -1), name: q.get("name") || "", city: q.get("city") || "" });
+}
+</script>
+</body>
+</html>
