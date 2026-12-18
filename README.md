@@ -8,6 +8,15 @@ A fast, lightweight, private web browser for Windows. Native C (Win32) shell on 
 
 **[Download the latest release](https://github.com/FreakNgo/antor/releases/latest)**
 
+## Screenshots
+| New tab page | Shields and privacy |
+|---|---|
+| ![New tab page](docs/screenshots/home.png) | ![Shields and privacy](docs/screenshots/shields.png) |
+
+| Wallpapers | Search settings |
+|---|---|
+| ![Wallpapers](docs/screenshots/wallpapers.png) | ![Search settings](docs/screenshots/search-settings.png) |
+
 ## Why Antor
 - Small installer, low memory use, idle tabs unloaded automatically
 - Built-in ad, tracker and cookie-banner blocking (shields)
