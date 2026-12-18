@@ -7,7 +7,7 @@ async def main():
     res = pathlib.Path("res").resolve()
     async with async_playwright() as p:
         b = await p.chromium.launch()
-        pg = await b.new_page(viewport={"width": 1120, "height": 700})
+        pg = await b.new_page(viewport={"width": 960, "height": 600})
         await pg.route("https://home.antify/**", lambda r: r.fulfill(
             path=str(res / (r.request.url.split("/")[-1].split("?")[0] or "home.html"))))
         for t in (0, 1):

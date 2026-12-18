@@ -1,6 +1,5 @@
-"""Render the two built-in wallpapers (no third-party photos).
-Usage: python3 -I wallpapers.py <blue_marble.jpg> <out_dir>
-Earth texture: NASA Blue Marble (public domain)."""
+"""Render the built-in forest wallpaper (no third-party photos).
+Usage: python3 -I wallpapers.py <out_dir>"""
 import sys, numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
@@ -10,73 +9,6 @@ rng = np.random.default_rng(7)
 def noise(w, h, cell):
     s = rng.random((h // cell + 2, w // cell + 2))
     return np.asarray(Image.fromarray((s * 255).astype(np.uint8)).resize((w, h), Image.BICUBIC), np.float32) / 255
-
-def space(tex_path, out):
-    tex = np.asarray(Image.open(tex_path).convert("RGB").resize((2048, 1024), Image.LANCZOS), np.float32)
-    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-    img = np.zeros((H, W, 3), np.float32) + np.array([3, 5, 10], np.float32)
-    for n, lo, hi in ((2600, 40, 130), (260, 130, 255)):
-        img[rng.integers(0, H, n), rng.integers(0, W, n)] = rng.uniform(lo, hi, n)[:, None]
-    # Earth: orthographic globe, larger than the frame so the limb crosses the windows
-    cx, cy, R = W * 0.56, H * 1.02, H * 0.90
-    x, y = (xx - cx) / R, (cy - yy) / R
-    r2 = x * x + y * y
-    z = np.sqrt(np.clip(1 - r2, 0, 1))
-    tilt, spin = np.radians(24), np.radians(62)
-    y3 = y * np.cos(tilt) + z * np.sin(tilt)
-    z3 = -y * np.sin(tilt) + z * np.cos(tilt)
-    lat = np.arcsin(np.clip(y3, -1, 1)); lon = np.arctan2(x, z3) + spin
-    u = ((lon / (2 * np.pi) + 0.5) % 1 * 2047).astype(int); v = ((0.5 - lat / np.pi) * 1023).astype(int)
-    earth = tex[v, u] * 1.08
-    cl = noise(W, H, 90) * .55 + noise(W, H, 34) * .3 + noise(W, H, 11) * .15
-    cl = np.clip((cl - .50) * 3.2, 0, 1)[..., None]
-    earth = earth * (1 - cl * .8) + 232 * cl * .8
-    light = np.clip(x * -.45 + y * .55 + z * .70, 0, 1)[..., None]
-    earth *= 0.12 + 0.95 * light
-    rim = np.clip((r2 - .72) / .28, 0, 1)[..., None]
-    earth = earth * (1 - rim * .55) + np.array([80, 150, 255]) * rim * .55
-    a = np.clip((1 - np.sqrt(r2)) * R / 1.5, 0, 1)[..., None]
-    glow = np.where(r2 > 1, np.exp(-(np.sqrt(r2) - 1) * R / 16), 0)[..., None]
-    img += glow * np.array([60, 130, 255]) * .8
-    img = img * (1 - a) + earth * a
-    view = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8))
-
-    # Cupola: round centre window + six trapezoids, drawn 2x for smooth edges
-    S, ox, oy = 2, W / 2, H * 0.50
-    mask = Image.new("L", (W * S, H * S), 0); d = ImageDraw.Draw(mask)
-    def P(rad, deg):
-        t = np.radians(deg); return ((ox + rad * np.cos(t)) * S, (oy - rad * np.sin(t)) * S)
-    d.ellipse([(ox - 215) * S, (oy - 215) * S, (ox + 215) * S, (oy + 215) * S], fill=255)
-    panes = []
-    for k in range(6):
-        a0, a1 = 60 * k + 3.5, 60 * k + 56.5
-        pts = [P(285, a0 + 2), P(285, (a0 + a1) / 2), P(285, a1 - 2), P(560, a1), P(575, (a0 + a1) / 2), P(560, a0)]
-        d.polygon(pts, fill=255); panes.append(pts)
-    mask = mask.filter(ImageFilter.GaussianBlur(5)).point(lambda p: 255 if p > 140 else 0)
-    frame = Image.new("RGB", (W * S, H * S), (13, 14, 17)); f = ImageDraw.Draw(frame)
-    for k in range(6):
-        f.line([P(228, 60 * k), P(1400, 60 * k)], fill=(30, 32, 37), width=30 * S)
-        f.line([P(228, 60 * k), P(1400, 60 * k)], fill=(46, 48, 54), width=3 * S)
-        for rad in range(300, 620, 45):
-            for off in (-21, 21):
-                px, py = P(rad, 60 * k); t = np.radians(60 * k)
-                px += -np.sin(t) * off * S; py += -np.cos(t) * off * S
-                f.ellipse([px - 4 * S, py - 4 * S, px + 4 * S, py + 4 * S], fill=(58, 60, 66))
-    for pts in panes:
-        f.line(pts + [pts[0]], fill=(52, 55, 62), width=22 * S, joint="curve")
-        f.line(pts + [pts[0]], fill=(20, 22, 26), width=9 * S, joint="curve")
-    for rad, col, wd in ((250, (44, 47, 53), 30), (232, (74, 77, 84), 5), (222, (18, 19, 23), 12)):
-        f.ellipse([(ox - rad) * S, (oy - rad) * S, (ox + rad) * S, (oy + rad) * S], outline=col, width=wd * S)
-    for k in range(24):
-        px, py = P(250, k * 15 + 7)
-        f.ellipse([px - 4 * S, py - 4 * S, px + 4 * S, py + 4 * S], fill=(92, 95, 102))
-    frame = frame.resize((W, H), Image.LANCZOS); mask = mask.resize((W, H), Image.LANCZOS)
-    fr = np.asarray(frame, np.float32) * (0.75 + 0.5 * noise(W, H, 6)[..., None])
-    frame = Image.fromarray(np.clip(fr, 0, 255).astype(np.uint8))
-    res = np.asarray(Image.composite(view, frame, mask), np.float32)
-    dist = np.sqrt(((xx - ox) / (W * .5)) ** 2 + ((yy - oy) / (H * .62)) ** 2)
-    res *= np.clip(1.12 - dist * .62, .08, 1)[..., None]
-    Image.fromarray(np.clip(res, 0, 255).astype(np.uint8)).save(out, quality=80, optimize=True, progressive=True)
 
 def forest(out):
     w, h = 2112, 1188
@@ -143,5 +75,4 @@ def forest(out):
     Image.fromarray(np.clip(res, 0, 255).astype(np.uint8)).save(out, quality=74, optimize=True, progressive=True)
 
 if __name__ == "__main__":
-    space(sys.argv[1], sys.argv[2] + "/space.jpg")
-    forest(sys.argv[2] + "/forest.jpg")
+    forest(sys.argv[1] + "/forest.jpg")

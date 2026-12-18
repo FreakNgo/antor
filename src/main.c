@@ -69,6 +69,10 @@ typedef struct {
     IStream *iconStream;
     ICoreWebView2NewWindowRequestedEventArgs *popupArgs;
     ICoreWebView2Deferral *popupDeferral;
+    struct { char host[48]; int n; } hits[5];   /* what the shields panel lists */
+    int nhits;
+    wchar_t script[64];      /* id of the injected youtube.js */
+    int scriptAsked, waiting;
 } Tab;
 
 static HINSTANCE g_inst;
@@ -81,7 +85,13 @@ static Tab *g_tabs[MAX_TABS];
 static int g_count, g_active = -1;
 static unsigned g_nextId = 1;
 static int g_theme = -1;       /* -1 first run, 0 Orbital, 1 Zen */
-static int g_adblock = 1;
+static int g_adblock = 1, g_popups = 1, g_cosmetic = 1, g_strict;
+static int g_ztabs, g_zrail, g_accent;      /* Zen: tabs on top, rail on the right; accent colour */
+static const UINT32 ACCENTS[5] = { 0xFF4F8CFF, 0xFF34C38F, 0xFFA78BFA, 0xFFF59E5B, 0xFFE8EAF0 };
+static HWND g_panel;
+static int g_adv, g_panelWasOpen;
+static DWORD g_panelClosedAt;
+static HFONT g_title, g_big, g_body, g_bodyBold;
 static unsigned long long g_total;
 static wchar_t g_name[64], g_city[64], g_allow[4096];
 static wchar_t g_dir[MAX_PATH], g_ini[MAX_PATH], g_marks[MAX_PATH], g_start[URL_MAX];
@@ -91,10 +101,11 @@ static const uint64_t *g_block;
 static size_t g_blockN;
 
 enum { BT_NONE, BT_BACK, BT_FWD, BT_RELOAD, BT_NEW, BT_SHIELD, BT_STAR, BT_THEME, BT_MENU,
-       BT_MIN, BT_MAX, BT_CLOSE, BT_HOME, BT_TAB = 100, BT_TABX = 200 };
+       BT_MIN, BT_MAX, BT_CLOSE, BT_HOME, BT_CUSTOM, BT_TAB = 100, BT_TABX = 200 };
+enum { M_SETUP, M_MIN, M_SIDE, M_TOP };
 enum { CMD_NEW = 1000, CMD_CLOSE, CMD_NEXT, CMD_PREV, CMD_FOCUSURL, CMD_RELOAD, CMD_BACK, CMD_FWD,
        CMD_FULL, CMD_THEME, CMD_CHOOSER, CMD_BLOCKER, CMD_PAUSE, CMD_MARK, CMD_DOWNLOADS, CMD_ABOUT,
-       CMD_EXIT, CMD_HOME, CMD_MARKS = 2000 };
+       CMD_EXIT, CMD_HOME, CMD_CUSTOMISE, CMD_TOPTABS, CMD_MARKS = 2000 };
 typedef struct { int id; RECT r; } Btn;
 static Btn g_btn[96];
 static int g_btnN, g_hot, g_down;
@@ -106,8 +117,10 @@ static void new_tab(const wchar_t *url, int activate);
 static void switch_tab(int i);
 static void close_tab(int i);
 static void command(int cmd);
+static void panel_refresh(void);
 
 static int S(int v) { return MulDiv(v, (int)g_dpi, 96); }
+static int mode(void) { return g_theme < 0 ? M_SETUP : g_theme == 0 ? M_MIN : g_ztabs ? M_TOP : M_SIDE; }
 static Tab *cur(void) { return (g_active >= 0 && g_active < g_count) ? g_tabs[g_active] : NULL; }
 static int tab_index(unsigned id) { for (int i = 0; i < g_count; i++) if (g_tabs[i]->id == id) return i; return -1; }
 static Tab *tab_by_id(void *ctx) { int i = tab_index((unsigned)(uintptr_t)ctx); return i < 0 ? NULL : g_tabs[i]; }
@@ -134,6 +147,13 @@ static void load_settings(void) {
     g_theme = (int)GetPrivateProfileIntW(L"app", L"theme", -1, g_ini);
     if (g_theme > 1) g_theme = -1;
     g_adblock = (int)GetPrivateProfileIntW(L"app", L"adblock", 1, g_ini);
+    g_popups = (int)GetPrivateProfileIntW(L"app", L"popups", 1, g_ini);
+    g_cosmetic = (int)GetPrivateProfileIntW(L"app", L"cosmetic", 1, g_ini);
+    g_strict = (int)GetPrivateProfileIntW(L"app", L"strict", 0, g_ini);
+    g_ztabs = GetPrivateProfileIntW(L"app", L"ztabs", 0, g_ini) == 1;
+    g_zrail = GetPrivateProfileIntW(L"app", L"zrail", 0, g_ini) == 1;
+    g_accent = (int)GetPrivateProfileIntW(L"app", L"accent", 0, g_ini);
+    if (g_accent < 0 || g_accent > 4) g_accent = 0;
     GetPrivateProfileStringW(L"app", L"name", L"", g_name, 64, g_ini);
     GetPrivateProfileStringW(L"app", L"city", L"", g_city, 64, g_ini);
     GetPrivateProfileStringW(L"app", L"allow", L"|", g_allow, 4096, g_ini);
@@ -193,8 +213,7 @@ static int site_paused(const wchar_t *page) {
     return wcsstr(g_allow, key) != NULL;
 }
 static int should_block(const wchar_t *url, const wchar_t *page, int isDocument) {
-    static const wchar_t *paths[] = { L"/pagead/", L"/pagead2/", L"/adsbygoogle.js", L"/api/stats/ads",
-        L"/get_midroll_info", L"/youtubei/v1/log_event", L"/gampad/ads", L"/pubads_impl" };
+    static const wchar_t *paths[] = { L"/pagead/", L"/pagead2/", L"/adsbygoogle.js", L"/gampad/ads", L"/pubads_impl" };
     if (!g_adblock || is_home(url) || site_paused(page)) return 0;
     if (isDocument) {                       /* never block the page the user asked for */
         size_t a = wcscspn(url, L"#"), b = wcscspn(page, L"#");
@@ -202,24 +221,23 @@ static int should_block(const wchar_t *url, const wchar_t *page, int isDocument)
     }
     char h[256], ph[256];
     if (!host_of(url, h, sizeof h)) return 0;
+    /* YouTube breaks playback when requests are refused; youtube.js handles its ads instead */
+    if (host_of(page, ph, sizeof ph) && (!strcmp(site_of(ph), "youtube.com") || !strcmp(site_of(ph), "youtube-nocookie.com")))
+        return 0;
     if (!isDocument)
         for (size_t i = 0; i < sizeof paths / sizeof *paths; i++) if (wcsstr(url, paths[i])) return 1;
     if (host_of(page, ph, sizeof ph) && !strcmp(site_of(h), site_of(ph))) return 0;  /* first party */
     return in_blocklist(h);
 }
 
-/* Hides leftover ad boxes and skips YouTube video ads. Injected only when the blocker is on. */
+/* Hides leftover ad boxes. YouTube video ads are handled by res/youtube.js. */
 static const wchar_t *PAGE_SCRIPT =
     L"(()=>{if(window.__antify)return;window.__antify=1;"
     L"const s=document.createElement('style');s.textContent='ins.adsbygoogle,[id^=\"google_ads_\"],[id^=\"div-gpt-ad\"],"
     L"iframe[src*=\"doubleclick.net\"],.adsbox,.ad-banner,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,"
     L"ytd-promoted-sparkles-web-renderer,#masthead-ad,.ytp-ad-overlay-container{display:none!important}';"
     L"(document.head||document.documentElement).appendChild(s);"
-    L"if(/(^|\\.)youtube\\.com$/.test(location.hostname))setInterval(()=>{"
-    L"const p=document.querySelector('.ad-showing');if(!p)return;"
-    L"const v=p.querySelector('video');if(v&&isFinite(v.duration))v.currentTime=v.duration;"
-    L"const b=document.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern');if(b)b.click();"
-    L"},400);})();";
+    L"})();";
 
 /* ------------------------------------------------------------------ COM callbacks */
 typedef struct { const void *vtbl; LONG ref; const IID *iid; void *ctx; } Handler;
@@ -249,18 +267,29 @@ static void json_str(wchar_t *d, size_t n, const wchar_t *s) {
     }
     d[k] = 0;
 }
-static void send_config(Tab *t) {
-    wchar_t n[400], c[400], j[900];
+static void send_config(Tab *t, const wchar_t *open) {
+    wchar_t n[400], c[400], j[1100];
     if (!t || !t->wv) return;
     json_str(n, 400, g_name); json_str(c, 400, g_city);
-    swprintf(j, 900, L"{\"theme\":%d,\"name\":\"%ls\",\"city\":\"%ls\"}", g_theme, n, c);
+    swprintf(j, 1100, L"{\"theme\":%d,\"name\":\"%ls\",\"city\":\"%ls\",\"ztabs\":%d,\"zrail\":%d,\"accent\":%d,\"open\":\"%ls\"}",
+             g_theme, n, c, g_ztabs, g_zrail, g_accent, open);
     ICoreWebView2_PostWebMessageAsJson(t->wv, j);
+}
+static void broadcast(void) {
+    for (int i = 0; i < g_count; i++) if (is_home(g_tabs[i]->page)) send_config(g_tabs[i], L"");
 }
 static void set_theme(int theme) {
     g_theme = theme ? 1 : 0;
     ini_int(L"theme", g_theme);
-    layout();
-    for (int i = 0; i < g_count; i++) if (is_home(g_tabs[i]->page)) send_config(g_tabs[i]);
+    layout(); broadcast();
+}
+static void set_option(const wchar_t *key, int v) {
+    if (!wcscmp(key, L"ztabs")) g_ztabs = v == 1;
+    else if (!wcscmp(key, L"zrail")) g_zrail = v == 1;
+    else if (!wcscmp(key, L"accent") && v >= 0 && v < 5) g_accent = v;
+    else return;
+    ini_int(key, v < 0 ? 0 : v);
+    layout(); broadcast();
 }
 
 static HRESULT STDMETHODCALLTYPE on_message(Handler *h, ICoreWebView2 *wv, ICoreWebView2WebMessageReceivedEventArgs *a) {
@@ -273,7 +302,8 @@ static HRESULT STDMETHODCALLTYPE on_message(Handler *h, ICoreWebView2 *wv, ICore
     if (!ours || FAILED(ICoreWebView2WebMessageReceivedEventArgs_TryGetWebMessageAsString(a, &msg)) || !msg) return S_OK;
     wchar_t *x = wcschr(msg, L'\n'), *y = NULL;
     if (x) { *x++ = 0; y = wcschr(x, L'\n'); if (y) *y++ = 0; }
-    if (!wcscmp(msg, L"ready")) send_config(t);
+    if (!wcscmp(msg, L"ready")) send_config(t, L"");
+    else if (!wcscmp(msg, L"set") && x && y) set_option(x, _wtoi(y));
     else if (!wcscmp(msg, L"theme") && x) set_theme(_wtoi(x));
     else if (!wcscmp(msg, L"profile") && x) {
         copy(g_name, x, 64); copy(g_city, y ? y : L"", 64);
@@ -294,6 +324,11 @@ static void respond(ICoreWebView2WebResourceRequestedEventArgs *a, const void *d
     if (s) IStream_Release(s);
 }
 
+static void note_hit(Tab *t, const char *host) {
+    for (int i = 0; i < t->nhits; i++) if (!strncmp(t->hits[i].host, host, 47)) { t->hits[i].n++; return; }
+    if (t->nhits < 5) { snprintf(t->hits[t->nhits].host, 48, "%s", host); t->hits[t->nhits++].n = 1; }
+}
+
 static HRESULT STDMETHODCALLTYPE on_request(Handler *h, ICoreWebView2 *wv, ICoreWebView2WebResourceRequestedEventArgs *a) {
     Tab *t = tab_by_id(h->ctx); ICoreWebView2WebResourceRequest *rq = NULL; LPWSTR uri = NULL;
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER;
@@ -305,13 +340,13 @@ static HRESULT STDMETHODCALLTYPE on_request(Handler *h, ICoreWebView2 *wv, ICore
     ICoreWebView2WebResourceRequestedEventArgs_get_ResourceContext(a, &ctx);
     if (is_home(uri)) {
         static const struct { const wchar_t *path; int id; const wchar_t *type; } files[] = {
-            { L"", 101, L"Content-Type: text/html; charset=utf-8" }, { L"space.jpg", 102, L"Content-Type: image/jpeg" },
+            { L"", 101, L"Content-Type: text/html; charset=utf-8" },
             { L"forest.jpg", 103, L"Content-Type: image/jpeg" }, { L"thumb0.jpg", 104, L"Content-Type: image/jpeg" },
             { L"thumb1.jpg", 105, L"Content-Type: image/jpeg" } };
         const wchar_t *p = uri + wcslen(HOME_URL);
         size_t n = wcscspn(p, L"?#");
         int found = 0;
-        for (int i = 0; i < 5 && !found; i++)
+        for (int i = 0; i < 4 && !found; i++)
             if (wcslen(files[i].path) == n && !wcsncmp(files[i].path, p, n)) {
                 DWORD len; const void *d = res(files[i].id, &len);
                 respond(a, d, len, 200, files[i].type); found = 1;
@@ -319,6 +354,8 @@ static HRESULT STDMETHODCALLTYPE on_request(Handler *h, ICoreWebView2 *wv, ICore
         if (!found) respond(a, NULL, 0, 404, L"");
     } else if (should_block(uri, t->page, ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT)) {
         respond(a, NULL, 0, 403, L"Access-Control-Allow-Origin: *");
+        char host[256];
+        if (host_of(uri, host, sizeof host)) note_hit(t, host);
         t->blocked++; g_total++;
         if (t == cur()) repaint();
     }
@@ -344,7 +381,7 @@ static HRESULT STDMETHODCALLTYPE on_nav_start(Handler *h, ICoreWebView2 *wv, ICo
     if (!t) return S_OK;
     ICoreWebView2NavigationStartingEventArgs_get_Uri(a, &u);
     if (u) { take(t->page, URL_MAX, u); }
-    t->blocked = 0; t->loading = 1;
+    t->blocked = 0; t->nhits = 0; t->loading = 1;
     if (t == cur()) repaint();
     return S_OK;
 }
@@ -419,7 +456,7 @@ CALLBACK_TYPE(on_icon)
 
 static HRESULT STDMETHODCALLTYPE on_dom(Handler *h, ICoreWebView2 *wv, ICoreWebView2DOMContentLoadedEventArgs *a) {
     Tab *t = tab_by_id(h->ctx); (void)a;
-    if (t && g_adblock && !is_home(t->page) && !site_paused(t->page)) ICoreWebView2_ExecuteScript(wv, PAGE_SCRIPT, NULL);
+    if (t && g_cosmetic && !is_home(t->page) && !site_paused(t->page)) ICoreWebView2_ExecuteScript(wv, PAGE_SCRIPT, NULL);
     return S_OK;
 }
 CALLBACK_TYPE(on_dom)
@@ -427,15 +464,59 @@ CALLBACK_TYPE(on_dom)
 static Tab *add_tab(const wchar_t *url, int activate);
 static void create_view(Tab *t);
 
+static void finish_popup(Tab *t);
+static wchar_t *g_ytScript;
+static int yt_wanted(void) { return g_cosmetic && !site_paused(L"https://www.youtube.com/"); }
+static void start_page(Tab *t) {
+    if (t->popupArgs) finish_popup(t);       /* the pop-up starts loading now */
+    else if (FAILED(ICoreWebView2_Navigate(t->wv, t->url))) ICoreWebView2_Navigate(t->wv, HOME_URL);
+}
+static void drop_script(Tab *t) {
+    if (t->script[0]) ICoreWebView2_RemoveScriptToExecuteOnDocumentCreated(t->wv, t->script);
+    t->script[0] = 0; t->scriptAsked = 0;
+}
+static HRESULT STDMETHODCALLTYPE on_script(Handler *h, HRESULT hr, LPCWSTR id) {
+    Tab *t = tab_by_id(h->ctx);
+    if (!t) return S_OK;
+    if (SUCCEEDED(hr) && id) copy(t->script, id, 64);
+    if (!yt_wanted()) drop_script(t);        /* switched off while it was being added */
+    if (t->waiting) { t->waiting = 0; start_page(t); }
+    return S_OK;
+}
+CALLBACK_TYPE(on_script)
+static void sync_script(Tab *t) {
+    if (!t->wv) return;
+    if (!yt_wanted()) { drop_script(t); return; }
+    if (t->scriptAsked || !g_ytScript) return;
+    ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler *h =
+        MAKE(CoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler, on_script, (void *)(uintptr_t)t->id);
+    t->scriptAsked = SUCCEEDED(ICoreWebView2_AddScriptToExecuteOnDocumentCreated(t->wv, g_ytScript, h));
+    ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler_Release(h);
+}
+static void sync_scripts(void) { for (int i = 0; i < g_count; i++) sync_script(g_tabs[i]); }
+
+static void apply_tracking(Tab *t) {
+    ICoreWebView2_13 *w13 = NULL; ICoreWebView2Profile *pr = NULL; ICoreWebView2Profile3 *p3 = NULL;
+    if (!t->wv || FAILED(ICoreWebView2_QueryInterface(t->wv, &IID_ICoreWebView2_13, (void **)&w13)) || !w13) return;
+    if (SUCCEEDED(ICoreWebView2_13_get_Profile(w13, &pr)) && pr) {
+        if (SUCCEEDED(ICoreWebView2Profile_QueryInterface(pr, &IID_ICoreWebView2Profile3, (void **)&p3)) && p3) {
+            ICoreWebView2Profile3_put_PreferredTrackingPreventionLevel(p3, g_strict ?
+                COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT : COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BALANCED);
+            ICoreWebView2Profile3_Release(p3);
+        }
+        ICoreWebView2Profile_Release(pr);
+    }
+    ICoreWebView2_13_Release(w13);
+}
+
 static HRESULT STDMETHODCALLTYPE on_popup(Handler *h, ICoreWebView2 *wv, ICoreWebView2NewWindowRequestedEventArgs *a) {
     Tab *t = tab_by_id(h->ctx); LPWSTR u = NULL; BOOL user = 0; (void)wv;
     if (!t) return S_OK;
     ICoreWebView2NewWindowRequestedEventArgs_get_Uri(a, &u);
     ICoreWebView2NewWindowRequestedEventArgs_get_IsUserInitiated(a, &user);
-    int paused = !g_adblock || site_paused(t->page);
-    int bad = !paused && (!user || (u && should_block(u, t->page, 0)));
+    int bad = !site_paused(t->page) && ((g_popups && !user) || (u && should_block(u, t->page, 0)));
     ICoreWebView2NewWindowRequestedEventArgs_put_Handled(a, TRUE);
-    if (bad) { t->blocked++; g_total++; repaint(); }
+    if (bad) { note_hit(t, "pop-up window"); t->blocked++; g_total++; repaint(); }
     else if (g_count < MAX_TABS) {
         Tab *n = add_tab(u ? u : L"about:blank", 1);
         if (n) {      /* hand the new view back so sign-in pop-ups keep their opener */
@@ -549,8 +630,7 @@ static HRESULT STDMETHODCALLTYPE on_controller(Handler *h, HRESULT hr, ICoreWebV
         ICoreWebView2Controller2_Release(c2);
     }
     ICoreWebView2 *wv = t->wv;
-    int popup = t->popupArgs != NULL;
-    if (popup) ICoreWebView2NewWindowRequestedEventArgs_put_NewWindow(t->popupArgs, wv);
+    if (t->popupArgs) ICoreWebView2NewWindowRequestedEventArgs_put_NewWindow(t->popupArgs, wv);
     ICoreWebView2_22 *w22 = NULL;
     if (SUCCEEDED(ICoreWebView2_QueryInterface(wv, &IID_ICoreWebView2_22, (void **)&w22)) && w22) {
         /* also sees requests from iframes and service workers */
@@ -580,8 +660,10 @@ static HRESULT STDMETHODCALLTYPE on_controller(Handler *h, HRESULT hr, ICoreWebV
         LISTEN(w15, ICoreWebView2_15_add_FaviconChanged, CoreWebView2FaviconChangedEventHandler, on_icon, ctx);
         ICoreWebView2_15_Release(w15);
     }
-    if (popup) finish_popup(t);     /* the pop-up starts loading now */
-    else if (FAILED(ICoreWebView2_Navigate(wv, t->url))) ICoreWebView2_Navigate(wv, HOME_URL);
+    apply_tracking(t);
+    t->waiting = 1;                 /* load only once youtube.js is in place */
+    sync_script(t);
+    if (!t->scriptAsked && t->waiting) { t->waiting = 0; start_page(t); }
     layout();
     if (t == cur() && GetFocus() != g_edit) ICoreWebView2Controller_MoveFocus(c, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
     return S_OK;
@@ -773,20 +855,6 @@ static void popup_menu(int btn, HMENU m) {
     DestroyMenu(m);
     if (c) command(c);
 }
-static void shield_menu(void) {
-    Tab *t = cur(); wchar_t a[96], b[96];
-    if (!t) return;
-    HMENU m = CreatePopupMenu();
-    swprintf(a, 96, L"%d blocked on this page", t->blocked);
-    swprintf(b, 96, L"%llu blocked in total", g_total);
-    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, a);
-    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, b);
-    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m, MF_STRING | (g_adblock ? MF_CHECKED : 0), CMD_BLOCKER, L"Block ads and trackers");
-    if (!is_home(t->page))
-        AppendMenuW(m, MF_STRING | (site_paused(t->page) ? MF_CHECKED : 0), CMD_PAUSE, L"Pause on this site");
-    popup_menu(BT_SHIELD, m);
-}
 static void main_menu(void) {
     HMENU m = CreatePopupMenu(), bm = CreatePopupMenu();
     int n = read_marks(m_url, m_name, MARKS);
@@ -802,7 +870,9 @@ static void main_menu(void) {
     AppendMenuW(m, MF_STRING, CMD_DOWNLOADS, L"Downloads\tCtrl+J");
     AppendMenuW(m, MF_STRING, CMD_FULL, L"Full screen\tF11");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m, MF_STRING, CMD_THEME, g_theme == 1 ? L"Switch to Orbital Dashboard" : L"Switch to Zen Forest");
+    AppendMenuW(m, MF_STRING, CMD_CUSTOMISE, L"Customise...");
+    if (g_theme == 1) AppendMenuW(m, MF_STRING | (g_ztabs ? MF_CHECKED : 0), CMD_TOPTABS, L"Tabs on top bar");
+    AppendMenuW(m, MF_STRING, CMD_THEME, g_theme == 1 ? L"Switch to Minimal" : L"Switch to Zen Forest");
     AppendMenuW(m, MF_STRING, CMD_CHOOSER, L"Theme chooser...");
     AppendMenuW(m, MF_STRING | (g_adblock ? MF_CHECKED : 0), CMD_BLOCKER, L"Block ads and trackers");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
@@ -828,6 +898,11 @@ static void command(int c) {
     case CMD_HOME: if (t && t->wv) ICoreWebView2_Navigate(t->wv, HOME_URL); break;
     case CMD_FULL: set_full(!g_full); break;
     case CMD_THEME: set_theme(g_theme == 1 ? 0 : 1); break;
+    case CMD_TOPTABS: set_option(L"ztabs", !g_ztabs); break;
+    case CMD_CUSTOMISE:
+        if (t && t->wv && is_home(t->page)) send_config(t, L"customise");
+        else new_tab(HOME_URL L"?customise", 1);
+        break;
     case CMD_CHOOSER:
         new_tab(HOME_URL L"?setup", 1); break;
     case CMD_BLOCKER:
@@ -842,6 +917,7 @@ static void command(int c) {
         if (at) memmove(at + 1, at + wcslen(key), (wcslen(at + wcslen(key)) + 1) * sizeof(wchar_t));
         else if (wcslen(g_allow) + wcslen(key) < 4090) wcscat(g_allow, key + 1);
         ini_set(L"allow", g_allow);
+        sync_scripts();
         if (t->wv) ICoreWebView2_Reload(t->wv);
         repaint(); break; }
     case CMD_MARK: toggle_mark(); break;
@@ -852,8 +928,8 @@ static void command(int c) {
         }
         break; }
     case CMD_ABOUT:
-        MessageBoxW(g_wnd, L"Antify Browser 1.0\n\nNative C shell on the Microsoft Edge WebView2 engine.\n"
-            L"Block list: StevenBlack/hosts (MIT).\nEarth imagery: NASA Blue Marble.\nWeather: Open-Meteo.com (CC BY 4.0).",
+        MessageBoxW(g_wnd, L"Antify Browser 1.2\n\nNative C shell on the Microsoft Edge WebView2 engine.\n"
+            L"Block list: StevenBlack/hosts (MIT).\nWeather: Open-Meteo.com (CC BY 4.0).",
             L"About", MB_OK); break;
     case CMD_EXIT: PostMessageW(g_wnd, WM_CLOSE, 0, 0); break;
     }
@@ -863,48 +939,73 @@ static void command(int c) {
 static void add_btn(int id, int x, int y, int w, int h) {
     if (g_btnN < 96) { g_btn[g_btnN].id = id; SetRect(&g_btn[g_btnN].r, x, y, x + w, y + h); g_btnN++; }
 }
+static void add_tab_btns(int i, int x, int y, int w, int h) {
+    if (w > S(64) || (i == g_active && w > S(40)))
+        add_btn(BT_TABX + i, x + w - S(24), y + (h - S(20)) / 2, S(20), S(20));
+    add_btn(BT_TAB + i, x, y, w, h);
+}
+static int bar_height(void) { int m = mode(); return m == M_MIN ? S(44) : m == M_SIDE ? S(46) : m == M_TOP ? S(40) : S(34); }
 static void build_buttons(const RECT *c) {
-    int W = c->right, H = c->bottom;
+    int W = c->right, H = c->bottom, m = mode(), b = S(32);
+    Tab *t = cur();
     g_btnN = 0; SetRectEmpty(&g_pill);
     if (g_full) return;
-    int th = g_theme == 1 ? S(46) : g_theme == 0 ? S(40) : S(34);
+    int th = bar_height();
     add_btn(BT_CLOSE, W - S(46), 0, S(46), th);
     add_btn(BT_MAX, W - S(92), 0, S(46), th);
     add_btn(BT_MIN, W - S(138), 0, S(46), th);
-    if (g_theme == 0) {                                   /* Orbital: tab strip + toolbar */
-        int avail = W - S(138) - S(8) - S(36) - S(48);
-        int tw = g_count ? avail / g_count : 0;
-        if (tw > S(220)) tw = S(220);
-        for (int i = 0; i < g_count; i++) {
-            int x = S(8) + i * tw;
-            if (tw > S(64) || i == g_active) add_btn(BT_TABX + i, x + tw - S(26), S(12), S(20), S(20));
-            add_btn(BT_TAB + i, x, S(6), tw - S(2), S(34));
-        }
-        add_btn(BT_NEW, S(12) + tw * g_count, S(8), S(28), S(28));
-        int y = S(46), b = S(32);
-        add_btn(BT_BACK, S(8), y, b, b); add_btn(BT_FWD, S(42), y, b, b); add_btn(BT_RELOAD, S(76), y, b, b);
-        SetRect(&g_pill, S(116), y, W - S(116), y + b);
-        add_btn(BT_STAR, g_pill.right - S(32), y + S(2), S(28), S(28));
-        add_btn(BT_SHIELD, W - S(108), y, b, b); add_btn(BT_THEME, W - S(74), y, b, b); add_btn(BT_MENU, W - S(40), y, b, b);
-    } else if (g_theme == 1) {                            /* Zen: side rail + slim bar */
-        int y = S(7), b = S(32), x = S(54);
-        add_btn(BT_HOME, S(8), S(7), S(32), S(32));
+    if (m == M_MIN) {                        /* one slim bar: nav, address, tabs */
+        int y = S(6), x = S(8), right = W - S(138) - S(8) - 3 * S(34);
         add_btn(BT_BACK, x, y, b, b); x += S(34);
-        Tab *t = cur();
+        if (t && t->canFwd) { add_btn(BT_FWD, x, y, b, b); x += S(34); }
+        add_btn(BT_RELOAD, x, y, b, b); x += S(42);
+        add_btn(BT_SHIELD, right, y, b, b); add_btn(BT_THEME, right + S(34), y, b, b); add_btn(BT_MENU, right + S(68), y, b, b);
+        int R = right - S(8), room = R - x, pw, px = x;
+        if (g_count < 2) {                   /* a single tab: just a centred address field */
+            pw = room - S(36); if (pw > S(560)) pw = S(560);
+            px = (W - pw) / 2;
+            if (px + pw + S(36) > R) px = R - S(36) - pw;
+            if (px < x) px = x;
+            add_btn(BT_NEW, px + pw + S(4), y, b, b);
+        } else {
+            pw = room * 2 / 5; if (pw > S(400)) pw = S(400);
+            int need = g_count * S(40);
+            if (room - pw - S(62) < need) pw = room - S(62) - need;
+            if (pw < S(170)) pw = S(170);
+            int tx = px + pw + S(10), area = R - tx - S(52), tw = area / g_count;
+            if (tw > S(180)) tw = S(180);
+            if (tw < 0) tw = 0;
+            for (int i = 0; i < g_count; i++) add_tab_btns(i, tx + i * tw, S(7), tw > S(3) ? tw - S(3) : 0, S(30));
+            add_btn(BT_NEW, tx + tw * g_count, y, b, b);
+        }
+        SetRect(&g_pill, px, y, px + pw, y + b);
+    } else if (m == M_TOP) {                 /* Zen with a tab strip */
+        int avail = W - S(138) - S(8) - S(36) - S(48), tw = g_count ? avail / g_count : 0;
+        if (tw > S(220)) tw = S(220);
+        for (int i = 0; i < g_count; i++) add_tab_btns(i, S(8) + i * tw, S(6), tw - S(2), S(34));
+        add_btn(BT_NEW, S(12) + tw * g_count, S(8), S(28), S(28));
+        int y = S(46);
+        add_btn(BT_HOME, S(8), y, b, b); add_btn(BT_BACK, S(42), y, b, b); add_btn(BT_FWD, S(76), y, b, b);
+        add_btn(BT_RELOAD, S(110), y, b, b);
+        SetRect(&g_pill, S(150), y, W - S(150), y + b);
+        add_btn(BT_SHIELD, W - S(142), y, b, b); add_btn(BT_CUSTOM, W - S(108), y, b, b);
+        add_btn(BT_THEME, W - S(74), y, b, b); add_btn(BT_MENU, W - S(40), y, b, b);
+    } else if (m == M_SIDE) {                /* Zen with a side rail */
+        int y = S(7), x = S(54), rail = g_zrail ? W - S(48) : 0;
+        add_btn(BT_HOME, S(8), y, b, b);
+        add_btn(BT_BACK, x, y, b, b); x += S(34);
         if (t && t->canFwd) { add_btn(BT_FWD, x, y, b, b); x += S(34); }
         add_btn(BT_RELOAD, x, y, b, b); x += S(40);
         SetRect(&g_pill, x, y, W - S(222), y + b);
-        add_btn(BT_STAR, g_pill.right - S(32), y + S(2), S(28), S(28));
         add_btn(BT_SHIELD, W - S(214), y, b, b); add_btn(BT_MENU, W - S(178), y, b, b);
-        int cell = S(36), room = H - S(54) - S(92);
+        int cell = S(36), room = H - S(54) - S(128);
         if (g_count && room / g_count < cell) cell = room / g_count;
-        for (int i = 0; i < g_count; i++) {
-            int ty = S(52) + i * cell;
-            add_btn(BT_TAB + i, S(6), ty, S(36), cell - S(2));
-        }
-        add_btn(BT_NEW, S(8), S(60) + cell * g_count, S(32), S(32));
-        add_btn(BT_THEME, S(8), H - S(40), S(32), S(32));
+        for (int i = 0; i < g_count; i++) add_btn(BT_TAB + i, rail + S(6), S(52) + i * cell, S(36), cell - S(2));
+        add_btn(BT_NEW, rail + S(8), S(60) + cell * g_count, b, b);
+        add_btn(BT_CUSTOM, rail + S(8), H - S(76), b, b);
+        add_btn(BT_THEME, rail + S(8), H - S(40), b, b);
     }
+    if (!IsRectEmpty(&g_pill)) add_btn(BT_STAR, g_pill.right - S(32), g_pill.top + S(2), S(28), S(28));
 }
 static void layout(void) {
     if (!g_wnd) return;
@@ -913,12 +1014,11 @@ static void layout(void) {
     build_buttons(&c);
     g_content = c;
     if (!g_full) {
-        if (g_theme == 0) g_content.top = S(84);
-        else if (g_theme == 1) { g_content.top = S(46); g_content.left = S(48); }
-        else g_content.top = S(34);
+        g_content.top = mode() == M_TOP ? S(84) : bar_height();
+        if (mode() == M_SIDE) { if (g_zrail) g_content.right -= S(48); else g_content.left = S(48); }
     }
     if (!g_full && g_theme >= 0) {
-        int h = S(19), left = g_pill.left + S(g_theme == 1 ? 36 : 16);
+        int h = S(19), left = g_pill.left + S(mode() == M_SIDE ? 36 : 16);
         SetWindowPos(g_edit, NULL, left, (g_pill.top + g_pill.bottom - h) / 2, g_pill.right - S(38) - left, h,
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     } else ShowWindow(g_edit, SW_HIDE);
@@ -931,6 +1031,7 @@ static void repaint(void) {
     RECT c; GetClientRect(g_wnd, &c);
     build_buttons(&c);
     InvalidateRect(g_wnd, NULL, FALSE);
+    panel_refresh();
 }
 
 /* ------------------------------------------------------------------ drawing */
@@ -995,6 +1096,9 @@ static void icon(int what, float cx, float cy, UINT32 col, int on) {
     case BT_HOME: LN(2, 8, 8, 2.5f); LN(8, 2.5f, 14, 8); LN(3.8f, 7, 3.8f, 13.5f); LN(3.8f, 13.5f, 12.2f, 13.5f); LN(12.2f, 13.5f, 12.2f, 7); break;
     case -1: /* globe */
         GdipDrawEllipse(G, p, X(2), Y(2), 12 * k, 12 * k); GdipDrawEllipse(G, p, X(5.3f), Y(2), 5.4f * k, 12 * k); LN(2, 8, 14, 8); break;
+    case BT_CUSTOM:
+        LN(2, 5, 8, 5); LN(12.5f, 5, 14, 5); GdipDrawEllipse(G, p, X(8.2f), Y(2.9f), 4.2f * k, 4.2f * k);
+        LN(2, 11, 3.5f, 11); LN(8, 11, 14, 11); GdipDrawEllipse(G, p, X(3.7f), Y(8.9f), 4.2f * k, 4.2f * k); break;
     case -2: /* search */
         GdipDrawEllipse(G, p, X(2.5f), Y(2.5f), 8 * k, 8 * k); LN(9.6f, 9.6f, 13.5f, 13.5f); break;
     }
@@ -1018,58 +1122,76 @@ static void paint(HDC out) {
     if (c.right <= 0 || c.bottom <= 0) return;
     HDC dc = CreateCompatibleDC(out);
     HBITMAP bmp = CreateCompatibleBitmap(out, c.right, c.bottom), old = (HBITMAP)SelectObject(dc, bmp);
-    int zen = g_theme == 1;
-    COLORREF bg = zen ? RGB(27, 30, 40) : RGB(29, 30, 33);
-    HBRUSH br = CreateSolidBrush(g_theme < 0 ? RGB(11, 12, 15) : bg);
+    int m = mode(), strip = m == M_MIN || m == M_TOP;
+    HBRUSH br = CreateSolidBrush(m == M_MIN ? RGB(14, 14, 16) : m == M_SETUP ? RGB(11, 12, 15) : RGB(27, 30, 40));
     FillRect(dc, &c, br); DeleteObject(br);
     GdipCreateFromHDC(dc, &G); GdipSetSmoothingMode(G, 4); GdipSetInterpolationMode(G, 7);
     Tab *t = cur();
+    UINT32 accent = ACCENTS[g_accent];
     float rad = (float)S(9);
-    if (g_theme == 0 && !g_full) { RECT tb = { 0, S(40), c.right, S(84) }; rrect(tb, 0, 0xFF2B2D31); }
-    if (g_theme >= 0 && !g_full)
-        rrect(g_pill, (g_pill.bottom - g_pill.top) / 2.0f, zen ? 0xFF2A2E3B : 0xFF1C1D20);
+    if (m == M_TOP && !g_full) { RECT tb = { 0, S(40), c.right, S(84) }; rrect(tb, 0, 0xFF262A36); }
+    if (m != M_SETUP && !g_full)
+        rrect(g_pill, (g_pill.bottom - g_pill.top) / 2.0f, m == M_MIN ? 0xFF1A1A1E : m == M_TOP ? 0xFF1B1E28 : 0xFF2A2E3B);
 
-    /* shapes and icons first (GDI+), then all text (GDI, ClearType) */
+    /* tab backgrounds first so their close buttons stay on top, then everything else */
+    for (int i = 0; i < g_btnN; i++) {
+        Btn *b = &g_btn[i]; int id = b->id;
+        if (id < BT_TAB || id >= BT_TABX) continue;
+        Tab *x = g_tabs[id - BT_TAB];
+        int on = id - BT_TAB == g_active, hot = g_hot == id || g_hot == id - BT_TAB + BT_TABX;
+        int w = b->r.right - b->r.left;
+        float cx = (b->r.left + b->r.right) / 2.0f, cy = (b->r.top + b->r.bottom) / 2.0f;
+        if (m == M_SIDE) {
+            if (on || hot) rrect(b->r, rad, on ? 0xFF353A4A : 0xFF2A2E3B);
+            if (on) {
+                int edge = g_zrail ? b->r.right + S(1) : b->r.left - S(4);
+                RECT bar = { edge, b->r.top + S(8), edge + S(3), b->r.bottom - S(8) };
+                rrect(bar, (float)S(1), accent);
+            }
+        } else if (m == M_TOP) {
+            if (on) {
+                RECT r = b->r; r.bottom += S(10); rrect(r, rad, 0xFF262A36);
+                RECT bar = { b->r.left + S(10), b->r.top, b->r.right - S(10), b->r.top + S(2) };
+                rrect(bar, (float)S(1), accent);
+            } else if (hot) { RECT r = b->r; r.bottom -= S(4); rrect(r, rad, 0xFF232734); }
+        } else {
+            if (on || hot) rrect(b->r, rad, on ? 0xFF232328 : 0xFF19191D);
+            if (on) { RECT bar = { b->r.left + S(10), b->r.bottom - S(2), b->r.left + S(26), b->r.bottom }; rrect(bar, (float)S(1), accent); }
+        }
+        if (m == M_SIDE) tab_icon(x, cx, cy, 0xFFD5D7DD);
+        else if (w > S(34)) tab_icon(x, (float)(b->r.left + S(18)), cy, 0xFFB9BBC2);
+        else if (w > S(18)) tab_icon(x, cx, cy, 0xFFB9BBC2);
+    }
     for (int i = 0; i < g_btnN; i++) {
         Btn *b = &g_btn[i]; int id = b->id, hot = g_hot == id;
         float cx = (b->r.left + b->r.right) / 2.0f, cy = (b->r.top + b->r.bottom) / 2.0f;
         UINT32 col = 0xFFD5D7DD;
-        if (id >= BT_TAB && id < BT_TABX) {
-            Tab *x = g_tabs[id - BT_TAB]; int on = id - BT_TAB == g_active;
-            if (zen) {
-                if (on || hot) rrect(b->r, rad, on ? 0xFF353A4A : 0xFF2A2E3B);
-                tab_icon(x, cx, cy, col);
-            } else {
-                if (on) { RECT r = b->r; r.bottom += S(10); rrect(r, rad, 0xFF2B2D31); }
-                else if (hot) { RECT r = b->r; r.bottom -= S(4); rrect(r, rad, 0xFF26282C); }
-                if (b->r.right - b->r.left > S(34)) tab_icon(x, b->r.left + S(18), cy, col);
-            }
-            continue;
-        }
+        if (id >= BT_TAB && id < BT_TABX) continue;
         if (id >= BT_TABX) {
             if (hot) dot(cx, cy, (float)S(9), 0xFF4A4D55);
-            icon(BT_CLOSE, cx, cy, 0xFFB8BAC0, 0);
+            icon(BT_CLOSE, cx, cy, 0xFF9A9DA5, 0);
             continue;
         }
         if (hot) {
             if (id == BT_CLOSE) rrect(b->r, 0, 0xFFC42B1C);
-            else if (id == BT_MIN || id == BT_MAX) rrect(b->r, 0, 0xFF3A3D45);
-            else rrect(b->r, rad, 0x28FFFFFF);
+            else if (id == BT_MIN || id == BT_MAX) rrect(b->r, 0, 0xFF33363F);
+            else rrect(b->r, rad, 0x22FFFFFF);
         }
-        if ((id == BT_BACK && !(t && t->canBack)) || (id == BT_FWD && !(t && t->canFwd))) col = 0xFF666A73;
+        if ((id == BT_BACK && !(t && t->canBack)) || (id == BT_FWD && !(t && t->canFwd))) col = 0xFF5C6069;
         int on = 0, what = id;
         if (id == BT_MAX) on = IsZoomed(g_wnd);
         if (id == BT_STAR) on = t && is_marked(t->url);
         if (id == BT_RELOAD && t && t->loading) what = BT_CLOSE;
         if (id == BT_SHIELD) {
-            on = g_adblock && !(t && site_paused(t->page));
-            col = on ? 0xFF6FD08C : 0xFF8A8D95;
+            on = !(t && site_paused(t->page));
+            col = on ? accent : 0xFF8A8D95;
         }
         icon(what, cx, cy, col, on);
     }
-    if (g_theme == 1 && !g_full) {
+    if (m == M_SIDE && !g_full) {
         icon(-2, (float)(g_pill.left + S(19)), (g_pill.top + g_pill.bottom) / 2.0f, 0xFF9BA0AD, 0);
-        RECT sep = { S(12), c.bottom - S(50), S(36), c.bottom - S(49) }; rrect(sep, 0, 0xFF3A3F4F);
+        int rail = g_zrail ? c.right - S(48) : 0;
+        RECT sep = { rail + S(12), c.bottom - S(86), rail + S(36), c.bottom - S(85) }; rrect(sep, 0, 0xFF3A3F4F);
     }
     RECT badge = { 0, 0, 0, 0 }; wchar_t count[8] = L"";
     for (int i = 0; i < g_btnN; i++) if (g_btn[i].id == BT_SHIELD && t && t->blocked) {
@@ -1080,16 +1202,190 @@ static void paint(HDC out) {
     }
     GdipDeleteGraphics(G);
     if (count[0]) text(dc, count, badge, RGB(255, 255, 255), g_small, DT_CENTER);
-    if (g_theme == 0) for (int i = 0; i < g_btnN; i++) {
+    if (strip) for (int i = 0; i < g_btnN; i++) {
         int id = g_btn[i].id;
         if (id < BT_TAB || id >= BT_TABX) continue;
-        RECT r = g_btn[i].r; r.left += S(34); r.right -= S(28);
+        RECT r = g_btn[i].r; r.left += S(32); r.right -= S(26);
         if (r.right - r.left > S(20))
-            text(dc, g_tabs[id - BT_TAB]->title, r, id - BT_TAB == g_active ? RGB(240, 241, 244) : RGB(160, 163, 170), g_font, DT_END_ELLIPSIS);
+            text(dc, g_tabs[id - BT_TAB]->title, r, id - BT_TAB == g_active ? RGB(240, 241, 244) : RGB(150, 153, 161), g_font, DT_END_ELLIPSIS);
     }
-    if (g_theme < 0 && !g_full) { RECT r = { S(14), 0, S(300), S(34) }; text(dc, APP_NAME, r, RGB(150, 155, 168), g_font, DT_LEFT); }
+    if (m == M_SETUP && !g_full) { RECT r = { S(14), 0, S(300), S(34) }; text(dc, APP_NAME, r, RGB(150, 155, 168), g_font, DT_LEFT); }
     BitBlt(out, 0, 0, c.right, c.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old); DeleteObject(bmp); DeleteDC(dc);
+}
+
+/* ------------------------------------------------------------------ shields panel */
+#define OPTS 4
+static RECT g_pSwitch, g_pAdv, g_pOpt[OPTS];
+static int panel_height(void) {
+    Tab *t = cur();
+    int rows = t && t->nhits ? t->nhits : 1;
+    return S(76 + 70 + 46 + 56) + (g_adv ? S(OPTS * 36 + 40 + rows * 20 + 30) : 0);
+}
+static void toggle_switch(RECT r, int on) {
+    float h = (float)(r.bottom - r.top), k = h / 2 - S(4);
+    rrect(r, h / 2, on ? ACCENTS[g_accent] : 0xFF4A4C55);
+    dot(on ? r.right - h / 2 : r.left + h / 2, r.top + h / 2, k, on ? 0xFF1B1C22 : 0xFFE6E7EB);
+}
+static void panel_paint(HWND h, HDC out) {
+    RECT c; GetClientRect(h, &c);
+    HDC dc = CreateCompatibleDC(out);
+    HBITMAP bmp = CreateCompatibleBitmap(out, c.right, c.bottom), old = (HBITMAP)SelectObject(dc, bmp);
+    HBRUSH br = CreateSolidBrush(RGB(34, 35, 40)); FillRect(dc, &c, br); DeleteObject(br);
+    GdipCreateFromHDC(dc, &G); GdipSetSmoothingMode(G, 4); GdipSetInterpolationMode(G, 7);
+    Tab *t = cur();
+    char hostA[256] = "";
+    int site = t && !is_home(t->page) && host_of(t->page, hostA, sizeof hostA);
+    int up = site && !site_paused(t->page), W = c.right, y;
+    static const wchar_t *labels[OPTS] = { L"Block ads and trackers", L"Block pop-ups", L"Hide ad boxes and video ads",
+                                           L"Strict tracking protection" };
+    int vals[OPTS] = { g_adblock, g_popups, g_cosmetic, g_strict };
+
+    dot((float)S(34), (float)S(38), (float)S(18), 0xFF2D2E35);
+    if (t) tab_icon(t, (float)S(34), (float)S(38), 0xFFD5D7DD);
+    SetRectEmpty(&g_pSwitch);
+    if (site) { SetRect(&g_pSwitch, W - S(68), S(23), W - S(16), S(53)); toggle_switch(g_pSwitch, up); }
+    RECT card = { S(12), S(76), W - S(12), S(132) };
+    rrect(card, (float)S(14), 0xFF1A1B1F);
+    y = S(146);
+    RECT line = { 0, y, W, y + 1 }; rrect(line, 0, 0xFF3A3B42);
+    SetRect(&g_pAdv, 0, y + 1, W, y + S(46));
+    icon(BT_CUSTOM, (float)S(28), (float)(y + S(23)), 0xFFC8CAD0, 0);
+    {   /* chevron */
+        GpPen *pen; GdipCreatePen1(0xFFC8CAD0, 1.5f * g_dpi / 96, 2, &pen);
+        float cx = (float)(W - S(28)), cy = (float)(y + S(23)), d = (float)(g_adv ? -S(3) : S(3));
+        GdipDrawLine(G, pen, cx - S(5), cy - d, cx, cy + d); GdipDrawLine(G, pen, cx, cy + d, cx + S(5), cy - d);
+        GdipDeletePen(pen);
+    }
+    y += S(46);
+    for (int i = 0; i < OPTS; i++) SetRectEmpty(&g_pOpt[i]);
+    int optY = y;
+    if (g_adv) {
+        for (int i = 0; i < OPTS; i++, y += S(36)) {
+            SetRect(&g_pOpt[i], 0, y, W, y + S(36));
+            RECT sw = { W - S(52), y + S(8), W - S(16), y + S(28) };
+            toggle_switch(sw, vals[i]);
+        }
+    }
+    int foot = c.bottom - S(56);
+    RECT fl = { 0, foot, W, foot + 1 }; rrect(fl, 0, 0xFF3A3B42);
+    GdipDeleteGraphics(G);
+
+    /* text */
+    wchar_t buf[300];
+    RECT r = { S(62), S(15), W - S(76), S(39) };
+    if (site) swprintf(buf, 300, L"%hs", !strncmp(hostA, "www.", 4) ? hostA + 4 : hostA);
+    else copy(buf, L"New Tab", 300);
+    text(dc, buf, r, RGB(245, 246, 248), g_title, DT_END_ELLIPSIS);
+    SetRect(&r, S(62), S(39), W - S(72), S(61));
+    if (!site) text(dc, L"Nothing to block here", r, RGB(180, 182, 190), g_body, DT_LEFT);
+    else {
+        const wchar_t *part[3] = { L"Shields ", up ? L"up" : L"down", L" for this site" };
+        for (int i = 0; i < 3; i++) {
+            SIZE sz; HFONT f = i == 1 ? g_bodyBold : g_body;
+            SelectObject(dc, f); GetTextExtentPoint32W(dc, part[i], (int)wcslen(part[i]), &sz);
+            text(dc, part[i], r, RGB(222, 224, 230), f, DT_LEFT);
+            r.left += sz.cx;
+        }
+    }
+    swprintf(buf, 300, L"%d", t ? t->blocked : 0);
+    SIZE a, b; const wchar_t *tail = L"trackers, ads and more blocked";
+    SelectObject(dc, g_big); GetTextExtentPoint32W(dc, buf, (int)wcslen(buf), &a);
+    SelectObject(dc, g_body); GetTextExtentPoint32W(dc, tail, (int)wcslen(tail), &b);
+    int x = (W - a.cx - S(10) - b.cx) / 2;
+    SetRect(&r, x, S(76), W, S(132)); text(dc, buf, r, RGB(245, 246, 248), g_big, DT_LEFT);
+    r.left = x + a.cx + S(10); text(dc, tail, r, RGB(214, 216, 222), g_body, DT_LEFT);
+    SetRect(&r, S(48), S(147), W - S(48), S(192)); text(dc, L"Advanced options", r, RGB(232, 234, 240), g_body, DT_LEFT);
+    if (g_adv) {
+        for (int i = 0; i < OPTS; i++) {
+            SetRect(&r, S(16), optY + i * S(36), W - S(60), optY + (i + 1) * S(36));
+            text(dc, labels[i], r, RGB(222, 224, 230), g_body, DT_LEFT);
+        }
+        y = optY + OPTS * S(36) + S(8);
+        SetRect(&r, S(16), y, W - S(16), y + S(22));
+        text(dc, L"Blocked on this page", r, RGB(140, 143, 153), g_bodyBold, DT_LEFT);
+        y += S(24);
+        if (!t || !t->nhits) { SetRect(&r, S(16), y, W - S(16), y + S(20)); text(dc, L"Nothing yet", r, RGB(165, 168, 176), g_font, DT_LEFT); y += S(20); }
+        else for (int i = 0; i < t->nhits; i++, y += S(20)) {
+            SetRect(&r, S(16), y, W - S(56), y + S(20));
+            swprintf(buf, 300, L"%hs", t->hits[i].host);
+            text(dc, buf, r, RGB(190, 192, 200), g_font, DT_END_ELLIPSIS);
+            SetRect(&r, W - S(56), y, W - S(16), y + S(20));
+            swprintf(buf, 300, L"%d", t->hits[i].n);
+            text(dc, buf, r, RGB(150, 153, 161), g_font, DT_RIGHT);
+        }
+        SetRect(&r, S(16), y + S(4), W - S(16), y + S(26));
+        swprintf(buf, 300, L"%llu blocked since you started using it", g_total);
+        text(dc, buf, r, RGB(140, 143, 153), g_font, DT_LEFT);
+    }
+    SetRect(&r, S(10), foot + S(9), W - S(10), foot + S(29));
+    text(dc, site ? L"If this site seems broken, try shields down." : L"Shields work on websites you visit.",
+         r, RGB(150, 153, 161), g_font, DT_CENTER);
+    OffsetRect(&r, 0, S(18));
+    text(dc, L"Changing a setting reloads the page.", r, RGB(120, 123, 133), g_font, DT_CENTER);
+    BitBlt(out, 0, 0, c.right, c.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, old); DeleteObject(bmp); DeleteDC(dc);
+}
+static void panel_round(void) {
+    int pref = 2;                                        /* Windows 11: rounded corners */
+    if (FAILED(DwmSetWindowAttribute(g_panel, 33, &pref, sizeof pref))) {
+        RECT r; GetWindowRect(g_panel, &r);
+        SetWindowRgn(g_panel, CreateRoundRectRgn(0, 0, r.right - r.left + 1, r.bottom - r.top + 1, S(18), S(18)), TRUE);
+    }
+}
+static void panel_refresh(void) {
+    if (!g_panel) return;
+    RECT r; GetWindowRect(g_panel, &r);
+    if (r.bottom - r.top != panel_height()) {
+        SetWindowPos(g_panel, NULL, 0, 0, S(330), panel_height(), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        panel_round();
+    }
+    InvalidateRect(g_panel, NULL, FALSE);
+}
+static void panel_option(int i) {
+    Tab *t = cur();
+    if (i == 0) { g_adblock = !g_adblock; ini_int(L"adblock", g_adblock); }
+    else if (i == 1) { g_popups = !g_popups; ini_int(L"popups", g_popups); }
+    else if (i == 2) { g_cosmetic = !g_cosmetic; ini_int(L"cosmetic", g_cosmetic); sync_scripts(); }
+    else { g_strict = !g_strict; ini_int(L"strict", g_strict); if (t) apply_tracking(t); }
+    if (t && t->wv && !is_home(t->page)) ICoreWebView2_Reload(t->wv);
+    repaint();
+}
+static LRESULT CALLBACK panel_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); panel_paint(h, dc); EndPaint(h, &ps); return 0; }
+    case WM_ACTIVATE:
+        if (LOWORD(w) == WA_INACTIVE) { g_panelClosedAt = GetTickCount(); PostMessageW(h, WM_CLOSE, 0, 0); }
+        return 0;
+    case WM_KEYDOWN: if (w == VK_ESCAPE) PostMessageW(h, WM_CLOSE, 0, 0); return 0;
+    case WM_LBUTTONUP: {
+        POINT p = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
+        if (PtInRect(&g_pSwitch, p)) command(CMD_PAUSE);
+        else if (PtInRect(&g_pAdv, p)) { g_adv = !g_adv; panel_refresh(); }
+        else for (int i = 0; i < OPTS; i++) if (PtInRect(&g_pOpt[i], p)) { panel_option(i); break; }
+        return 0; }
+    case WM_DESTROY: g_panel = NULL; return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static void close_panel(void) { if (g_panel) DestroyWindow(g_panel); }
+static void open_panel(void) {
+    RECT b = { 0, 0, 0, 0 };
+    for (int i = 0; i < g_btnN; i++) if (g_btn[i].id == BT_SHIELD) b = g_btn[i].r;
+    POINT p = { b.right + S(8), b.bottom + S(8) };
+    ClientToScreen(g_wnd, &p);
+    MONITORINFO mi = { sizeof mi };
+    GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mi);
+    int w = S(330), x = p.x - w;
+    if (x < mi.rcWork.left + S(8)) x = mi.rcWork.left + S(8);
+    if (x + w > mi.rcWork.right - S(8)) x = mi.rcWork.right - S(8) - w;
+    g_panel = CreateWindowExW(WS_EX_TOOLWINDOW, L"AntifyShields", L"Shields", WS_POPUP, x, p.y, w, panel_height(),
+                              g_wnd, NULL, g_inst, NULL);
+    if (!g_panel) return;
+    panel_round();
+    ShowWindow(g_panel, SW_SHOW);
+    SetFocus(g_panel);
 }
 
 static int hit(int x, int y) {
@@ -1108,7 +1404,8 @@ static void click(int id) {
     case BT_HOME: command(CMD_HOME); break;
     case BT_STAR: command(CMD_MARK); break;
     case BT_THEME: command(CMD_THEME); break;
-    case BT_SHIELD: shield_menu(); break;
+    case BT_SHIELD: if (g_panel) close_panel(); else if (!g_panelWasOpen) open_panel(); break;
+    case BT_CUSTOM: command(CMD_CUSTOMISE); break;
     case BT_MENU: main_menu(); break;
     case BT_MIN: ShowWindow(g_wnd, SW_MINIMIZE); break;
     case BT_MAX: ShowWindow(g_wnd, IsZoomed(g_wnd) ? SW_RESTORE : SW_MAXIMIZE); break;
@@ -1119,7 +1416,9 @@ static void click(int id) {
 static void make_fonts(void) {
     if (g_font) { DeleteObject(g_font); DeleteObject(g_small); DeleteObject(g_editFont); }
 #define FONT(px, wt) CreateFontW(-S(px), 0, 0, 0, wt, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI")
+    if (g_title) { DeleteObject(g_title); DeleteObject(g_big); DeleteObject(g_body); DeleteObject(g_bodyBold); }
     g_font = FONT(12, FW_NORMAL); g_small = FONT(10, FW_BOLD); g_editFont = FONT(14, FW_NORMAL);
+    g_title = FONT(18, FW_BOLD); g_big = FONT(26, FW_SEMIBOLD); g_body = FONT(14, FW_NORMAL); g_bodyBold = FONT(14, FW_BOLD);
     if (g_edit) SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_editFont, TRUE);
 }
 
@@ -1145,18 +1444,19 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         RECT c; GetClientRect(h, &c);
         if (!IsZoomed(h) && p.y < S(4)) return p.x < S(10) ? HTTOPLEFT : p.x > c.right - S(10) ? HTTOPRIGHT : HTTOP;
         if (hit(p.x, p.y) || PtInRect(&g_pill, p)) return HTCLIENT;
-        int bar = g_theme == 1 ? S(46) : g_theme == 0 ? S(40) : S(34);
-        return p.y < bar ? HTCAPTION : HTCLIENT;
+        return p.y < bar_height() ? HTCAPTION : HTCLIENT;
     }
     case WM_GETMINMAXINFO: {
         MINMAXINFO *mi = (MINMAXINFO *)l;
-        mi->ptMinTrackSize.x = S(640); mi->ptMinTrackSize.y = S(420);
+        mi->ptMinTrackSize.x = S(720); mi->ptMinTrackSize.y = S(440);
         return 0; }
     case WM_SIZE:
+        close_panel();
         if (w == SIZE_MINIMIZED) { if (cur() && cur()->ctl) ICoreWebView2Controller_put_IsVisible(cur()->ctl, FALSE); }
         else { if (cur() && cur()->ctl) ICoreWebView2Controller_put_IsVisible(cur()->ctl, TRUE); layout(); }
         return 0;
     case WM_MOVE:
+        close_panel();
         if (cur() && cur()->ctl) ICoreWebView2Controller_NotifyParentWindowPositionChanged(cur()->ctl);
         break;
     case WM_DPICHANGED: {
@@ -1169,7 +1469,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
         paint(dc); EndPaint(h, &ps); return 0; }
     case WM_CTLCOLOREDIT: {
-        COLORREF bg = g_theme == 1 ? RGB(42, 46, 59) : RGB(28, 29, 32);
+        COLORREF bg = mode() == M_SIDE ? RGB(42, 46, 59) : mode() == M_TOP ? RGB(27, 30, 40) : RGB(26, 26, 30);
         static COLORREF last;
         if (!g_editBrush || last != bg) { if (g_editBrush) DeleteObject(g_editBrush); g_editBrush = CreateSolidBrush(bg); last = bg; }
         SetBkColor((HDC)w, bg); SetTextColor((HDC)w, RGB(232, 234, 240));
@@ -1182,6 +1482,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0; }
     case WM_MOUSELEAVE: g_hot = 0; InvalidateRect(h, NULL, FALSE); return 0;
     case WM_LBUTTONDOWN: {
+        g_panelWasOpen = GetTickCount() - g_panelClosedAt < 150;
         g_down = hit(GET_X_LPARAM(l), GET_Y_LPARAM(l));
         if (!g_down && PtInRect(&g_pill, (POINT){ GET_X_LPARAM(l), GET_Y_LPARAM(l) })) SetFocus(g_edit);
         return 0; }
@@ -1201,6 +1502,14 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             AppendMenuW(mn, MF_STRING, CMD_CLOSE, L"Close tab\tCtrl+W");
             AppendMenuW(mn, MF_STRING, CMD_NEW, L"New tab\tCtrl+T");
             popup_menu(BT_TAB + g_active, mn);
+        } else if (!id && g_theme >= 0) {          /* empty chrome: quick access to the look */
+            HMENU mn = CreatePopupMenu();
+            if (g_theme == 1) AppendMenuW(mn, MF_STRING | (g_ztabs ? MF_CHECKED : 0), CMD_TOPTABS, L"Tabs on top bar");
+            AppendMenuW(mn, MF_STRING, CMD_CUSTOMISE, L"Customise...");
+            POINT pt; GetCursorPos(&pt);
+            int cmd = TrackPopupMenu(mn, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, NULL);
+            DestroyMenu(mn);
+            if (cmd) command(cmd);
         }
         return 0; }
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
@@ -1302,6 +1611,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     load_settings();
     cache_marks();
     DWORD blen; g_block = (const uint64_t *)res(106, &blen); g_blockN = blen / 8;
+    {
+        DWORD n; const char *js = (const char *)res(108, &n);
+        int w = js ? MultiByteToWideChar(CP_UTF8, 0, js, (int)n, NULL, 0) : 0;
+        g_ytScript = w ? (wchar_t *)calloc(w + 1, sizeof(wchar_t)) : NULL;
+        if (g_ytScript) MultiByteToWideChar(CP_UTF8, 0, js, (int)n, g_ytScript, w);
+    }
     int argc = 0; wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc > 1 && argv[1][0] != L'-') {
         if (wcsstr(argv[1], L"://")) copy(g_start, argv[1], URL_MAX);
@@ -1319,6 +1634,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     wc.hIconSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     RegisterClassExW(&wc);
+    WNDCLASSEXW pc = { sizeof pc };
+    pc.style = CS_DROPSHADOW; pc.lpfnWndProc = panel_proc; pc.hInstance = inst; pc.lpszClassName = L"AntifyShields";
+    pc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    RegisterClassExW(&pc);
     HDC screen = GetDC(NULL); g_dpi = GetDeviceCaps(screen, LOGPIXELSX); ReleaseDC(NULL, screen);
     RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     int ww = S(1200), wh = S(760);

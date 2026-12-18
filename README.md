@@ -15,8 +15,18 @@ Run `AntifyBrowser.exe`, pick a theme, start browsing.
 | Alt+Left / Alt+Right / Alt+Home | back / forward / home |
 | F11 | full screen |
 
-Right-click a quick link to change it. The gear on the New Tab page sets your name,
-city and wallpaper. Click the shield for blocker controls.
+Themes: **Minimal** (one slim bar, clean New Tab) and **Zen Forest**.
+
+Customise (sliders button, bottom right of the New Tab page, or in the menu): tab position
+(side rail or top bar) and rail side for Zen, accent colour, clock style, size and position,
+which widgets show, background mood, darkening, your own picture, name and city.
+Right-click a quick link to edit or remove it.
+
+Click the shield for the shields panel: turn blocking off for one site, or open Advanced
+options for pop-ups, ad boxes and video ads, and strict tracking protection.
+
+On YouTube no requests are blocked (it breaks playback when they are). Instead `res/youtube.js`
+removes the ad data before the player reads it, and fast-forwards any ad that still gets through.
 
 Data lives in `%LOCALAPPDATA%\AntifyBrowser` (delete that folder to reset everything).
 
@@ -24,7 +34,7 @@ Data lives in `%LOCALAPPDATA%\AntifyBrowser` (delete that folder to reset everyt
 `./build.sh` with MinGW-w64 and python3 (cross-builds from Linux).
 
 ## Credits
-Block list: StevenBlack/hosts (MIT). Earth texture: NASA Blue Marble. Weather: Open-Meteo (CC BY 4.0).
+Block list: StevenBlack/hosts (MIT). Weather: Open-Meteo (CC BY 4.0).
 WebView2 loader and header: Microsoft.
 
 ## Licence
