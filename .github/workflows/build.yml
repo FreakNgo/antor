@@ -10,8 +10,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write          # only used to attach the exe to a release
+    outputs:
+      unsigned-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
 
@@ -23,32 +23,62 @@ jobs:
       - name: Check that the tag matches the version in the code
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          if [ -f src/shared.h ]; then
-            code=$(grep -oP 'APP_VERSION L"\K[0-9.]+' src/shared.h)
-            tag="${GITHUB_REF_NAME#v}"
-            echo "code=$code tag=$tag"
-            test "$code" = "$tag"
-          else
-            echo "early version without a version header: skipped"
-          fi
+          code=$(grep -oP 'APP_VERSION L"\K[0-9.]+' src/shared.h)
+          tag="${GITHUB_REF_NAME#v}"
+          echo "code=$code tag=$tag"
+          test "$code" = "$tag"
 
       - name: Build
         run: sh ./build.sh
 
-      - name: Checksum
-        run: cd dist && sha256sum *.exe | tee SHA256SUMS.txt
+      - id: upload-unsigned
+        name: Upload the unsigned installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned
+          path: dist/*.exe
+
+  # Runs only for tags, and only once SignPath is set up (see CODE_SIGNING_POLICY.md).
+  # Enable it by adding the repository variable SIGNPATH_ORGANIZATION_ID and the secret SIGNPATH_API_TOKEN.
+  sign:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: antor
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ needs.build.outputs.unsigned-artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
 
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-build
-          path: |
-            dist/*.exe
-            dist/SHA256SUMS.txt
+          name: signed
+          path: signed/*.exe
+
+  release:
+    needs: [build, sign]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' && (needs.sign.result == 'success' || needs.sign.result == 'skipped')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Get the signed files, or the unsigned ones if signing is not enabled
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.sign.result == 'success' && 'signed' || 'unsigned' }}
+          path: dist
+
+      - name: Checksum
+        run: cd dist && sha256sum *.exe | tee SHA256SUMS.txt
 
       - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/*.exe dist/SHA256SUMS.txt \
-            --title "$GITHUB_REF_NAME" --generate-notes
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

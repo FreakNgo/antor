@@ -1,6 +1,21 @@
-# Antor 2.8.0
+# Antor
 
-Native C (Win32) browser shell on the Microsoft Edge WebView2 engine.
+A fast, lightweight, private web browser for Windows. Native C (Win32) shell on the Microsoft Edge WebView2 engine. No accounts, no telemetry, no tracking.
+
+[![Build](https://github.com/FreakNgo/antor/actions/workflows/build.yml/badge.svg)](https://github.com/FreakNgo/antor/actions/workflows/build.yml)
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
+![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-informational)
+
+**[Download the latest release](https://github.com/FreakNgo/antor/releases/latest)**
+
+## Why Antor
+- Small installer, low memory use, idle tabs unloaded automatically
+- Built-in ad, tracker and cookie-banner blocking (shields)
+- Incognito, bookmarks (import from Chrome, Edge, Brave, Firefox), history, downloads manager
+- No account, no telemetry, everything stays in `%LOCALAPPDATA%\Antor`
+- Open source, MIT licensed, built from public source by GitHub Actions
+
+## Version 2.8.0
 
 ## Install
 Run `Antor-Setup.exe` and follow the wizard. It copies the browser to
@@ -101,8 +116,14 @@ WebView2 loader and header: Microsoft.
 - Cast discovery, background model downloads and the translate service are off.
 - See PUBLISHING.md before you share the setup.
 
-## Licence
-MIT, see LICENSE.
+## Code signing
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md), [PRIVACY.md](PRIVACY.md) and [SECURITY.md](SECURITY.md).
+Until signing is active, Windows SmartScreen may warn on first run (More info > Run anyway). Verify the
+download with `SHA256SUMS.txt` from the release page.
+
+## Contributing
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Licence
-MIT, see LICENSE.
+MIT, see [LICENSE](LICENSE).
