@@ -274,11 +274,11 @@ static void send_list(Tab *t, const wchar_t *name) {
         }
         free(text);
     } else if (!wcscmp(name, L"settings")) {
-        wchar_t n[700]; unsigned mem, procs; browser_memory(&mem, &procs);
-        swprintf(n, 700, L"{\"list\":\"settings\",\"theme\":%d,\"ztabs\":%d,\"zrail\":%d,\"accent\":%d,\"bar\":%d,\"restore\":%d,"
-                 L"\"isdefault\":%d,\"autofill\":%d,\"cookies\":%d,\"mem\":%u,\"procs\":%u,\"asksave\":%d,\"lowram\":%d,\"savermin\":%d,\"keephist\":%d,\"adblock\":%d,\"popups\":%d,\"cosmetic\":%d,\"strict\":%d,\"search\":%d,"
+        wchar_t n[760]; unsigned mem, procs; browser_memory(&mem, &procs);
+        swprintf(n, 760, L"{\"list\":\"settings\",\"theme\":%d,\"ztabs\":%d,\"zrail\":%d,\"accent\":%d,\"bar\":%d,\"restore\":%d,"
+                 L"\"isdefault\":%d,\"autofill\":%d,\"cookies\":%d,\"mem\":%u,\"procs\":%u,\"asksave\":%d,\"lowram\":%d,\"savermin\":%d,\"keephist\":%d,\"adblock\":%d,\"popups\":%d,\"cosmetic\":%d,\"strict\":%d,\"search\":%d,\"updates\":%d,"
                  L"\"blocked\":%llu,\"version\":", g_theme, g_ztabs, g_zrail, g_accent, g_bar, g_restore, is_default_browser(), g_autofill, g_cookies, mem, procs, g_askSave, g_lowRam, g_saverMin,
-                 g_keepHist, g_adblock, g_popups, g_cosmetic, g_strict, g_search, g_total);
+                 g_keepHist, g_adblock, g_popups, g_cosmetic, g_strict, g_search, g_updates, g_total);
         put(&b, n); put_json(&b, APP_VERSION);
         put(&b, L",\"name\":"); put_json(&b, g_name);
         put(&b, L",\"city\":"); put_json(&b, g_city);

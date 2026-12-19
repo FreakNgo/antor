@@ -10,7 +10,7 @@ mkdir -p build dist
 python3 -I tools/gen.py blocklist res/hosts.txt res/extra-domains.txt res/blocklist.bin
 $RC -Isrc res/app.rc -O coff -o build/app.res
 $CC $FLAGS -isystem src src/main.c build/app.res -o build/Antor.exe \
-    -lgdiplus -lole32 -lshlwapi -lshell32 -ldwmapi -lcomctl32 -lgdi32 -luser32 -ladvapi32 -luuid -lcomdlg32
+    -lgdiplus -lole32 -lshlwapi -lshell32 -ldwmapi -lcomctl32 -lgdi32 -luser32 -ladvapi32 -luuid -lcomdlg32 -lwinhttp
 $RC -Isrc res/setup.rc -O coff -o build/setup.res
 $CC $FLAGS src/setup.c build/setup.res -o dist/Antor-Setup.exe \
     -lole32 -lshlwapi -lshell32 -ldwmapi -lgdi32 -luser32 -ladvapi32 -luuid

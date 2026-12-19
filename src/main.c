@@ -11,6 +11,7 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <shellapi.h>
+#include <winhttp.h>
 #include <commctrl.h>
 #include <commdlg.h>
 #include <tlhelp32.h>
@@ -105,7 +106,9 @@ static HFONT g_title, g_big, g_body, g_bodyBold;
 static unsigned long long g_total;
 static wchar_t g_name[64], g_city[64], g_allow[4096];
 static wchar_t g_dir[MAX_PATH], g_ini[MAX_PATH], g_marks[MAX_PATH], g_hist[MAX_PATH], g_dlFile[MAX_PATH], g_sess[MAX_PATH], g_start[URL_MAX];
-static int g_bar = 1, g_keepHist = 1, g_restore, g_saverMin = 15, g_lowRam, g_askSave = 1, g_autofill = 1, g_cookies = 1, g_search, g_lastClosed;
+static int g_bar = 1, g_keepHist = 1, g_restore, g_saverMin = 15, g_lowRam, g_askSave = 1, g_autofill = 1, g_cookies = 1, g_search, g_lastClosed, g_updates = 1;
+static wchar_t g_newVer[24];     /* newer version found on GitHub, shown in the menu */
+static void update_check(void);
 static int g_incog;            /* this process is the private window: nothing about it is saved */
 #define CLOSED_MAX 12
 static wchar_t *g_closed[CLOSED_MAX];
@@ -123,7 +126,8 @@ enum { M_SETUP, M_MIN, M_SIDE, M_TOP };
 enum { CMD_NEW = 1000, CMD_CLOSE, CMD_NEXT, CMD_PREV, CMD_FOCUSURL, CMD_RELOAD, CMD_BACK, CMD_FWD,
        CMD_FULL, CMD_THEME, CMD_PAUSE, CMD_MARK, CMD_DOWNLOADS, CMD_ABOUT,
        CMD_EXIT, CMD_HOME, CMD_CUSTOMISE, CMD_TOPTABS, CMD_REOPEN, CMD_BAR, CMD_MANAGE, CMD_HISTORY, CMD_CLEAR,
-       CMD_INCOGNITO, CMD_SETTINGS, CMD_SHOT, CMD_DUP, CMD_OTHERS, CMD_MARKS = 2000 };
+       CMD_INCOGNITO, CMD_SETTINGS, CMD_SHOT, CMD_DUP, CMD_OTHERS, CMD_DEVTOOLS, CMD_FIND, CMD_PRINT, CMD_ZOOM0,
+       CMD_IMPORT, CMD_IMPORTFILE, CMD_UPDATE, CMD_MARKS = 2000 };
 #define MENU_MARKS 40
 typedef struct { int id; RECT r; } Btn;
 static Btn g_btn[192];
@@ -142,6 +146,7 @@ static void apply_autofill(Tab *t);
 static void page_download(const wchar_t *what, const wchar_t *idText);
 static void browser_memory(unsigned *mb, unsigned *procs);
 static void apply_tracking(Tab *t);
+static void zoom_apply(Tab *t);
 
 static int S(int v) { return MulDiv(v, (int)g_dpi, 96); }
 static int mode(void) { return g_theme < 0 ? M_SETUP : g_theme == 0 ? M_MIN : g_ztabs ? M_TOP : M_SIDE; }
@@ -361,6 +366,7 @@ static void set_option(const wchar_t *key, int v) {
     else if (!wcscmp(key, L"asksave")) g_askSave = v == 1;
     else if (!wcscmp(key, L"autofill")) { g_autofill = v == 1; for (int i = 0; i < g_count; i++) apply_autofill(g_tabs[i]); }
     else if (!wcscmp(key, L"cookies")) g_cookies = v == 1;
+    else if (!wcscmp(key, L"updates")) { g_updates = v == 1; if (g_updates) update_check(); else g_newVer[0] = 0; }
     else if (!wcscmp(key, L"search") && v >= 0 && v <= 3) g_search = v;
     else if (!wcscmp(key, L"adblock")) g_adblock = v == 1;
     else if (!wcscmp(key, L"popups")) g_popups = v == 1;
@@ -580,6 +586,7 @@ static HRESULT STDMETHODCALLTYPE on_source(Handler *h, ICoreWebView2 *wv, ICoreW
     if (!t) return S_OK;
     ICoreWebView2_get_Source(wv, &u);
     if (u) { take(t->url, URL_MAX, u); copy(t->page, t->url, URL_MAX); }
+    zoom_apply(t);
     if (t == cur()) { show_url(0); layout(); }
     return S_OK;
 }
@@ -1031,13 +1038,15 @@ static void browser_memory(unsigned *mb, unsigned *procs) {
     *mb = (unsigned)(total / (1024 * 1024));
 }
 
+#include "extras.inc"
+
 static int shortcut(UINT vk) {
     int ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0, alt = GetKeyState(VK_MENU) < 0;
     int c = 0;
     if (ctrl && !alt && shift) {
         if (vk == 'T') c = CMD_REOPEN; else if (vk == 'B') c = CMD_BAR; else if (vk == 'S') c = CMD_SHOT;
         else if (vk == 'O') c = CMD_MANAGE; else if (vk == VK_DELETE) c = CMD_CLEAR;
-        else if (vk == 'N') c = CMD_INCOGNITO;
+        else if (vk == 'N') c = CMD_INCOGNITO; else if (vk == 'I') c = CMD_DEVTOOLS;
         else if (vk == VK_TAB) c = CMD_PREV;
     } else if (ctrl && !alt) {
         if (vk == 'T') c = CMD_NEW; else if (vk == 'W' || vk == VK_F4) c = CMD_CLOSE;
@@ -1045,11 +1054,12 @@ static int shortcut(UINT vk) {
         else if (vk == 'L') c = CMD_FOCUSURL; else if (vk == 'D') c = CMD_MARK;
         else if (vk == 'J') c = CMD_DOWNLOADS; else if (vk == 'H') c = CMD_HISTORY;
         else if (vk == VK_OEM_COMMA) c = CMD_SETTINGS;
+        else if (vk == 'F') c = CMD_FIND; else if (vk == 'P') c = CMD_PRINT;
     } else if (alt && !ctrl) {
         if (vk == VK_LEFT) c = CMD_BACK; else if (vk == VK_RIGHT) c = CMD_FWD;
         else if (vk == VK_HOME) c = CMD_HOME; else if (vk == 'D') c = CMD_FOCUSURL;
     } else if (!ctrl && !alt) {
-        if (vk == VK_F11) c = CMD_FULL; else if (vk == VK_F6) c = CMD_FOCUSURL;
+        if (vk == VK_F11) c = CMD_FULL; else if (vk == VK_F6) c = CMD_FOCUSURL; else if (vk == VK_F12) c = CMD_DEVTOOLS;
     }
     if (c) PostMessageW(g_wnd, WM_APP_CMD, c, 0);
     return c != 0;
@@ -1162,6 +1172,7 @@ static HRESULT STDMETHODCALLTYPE on_controller(Handler *h, HRESULT hr, ICoreWebV
     LISTEN(wv, ICoreWebView2_add_WebMessageReceived, CoreWebView2WebMessageReceivedEventHandler, on_message, ctx);
     LISTEN(wv, ICoreWebView2_add_ProcessFailed, CoreWebView2ProcessFailedEventHandler, on_failed, ctx);
     LISTEN(c, ICoreWebView2Controller_add_AcceleratorKeyPressed, CoreWebView2AcceleratorKeyPressedEventHandler, on_key, ctx);
+    LISTEN(c, ICoreWebView2Controller_add_ZoomFactorChanged, CoreWebView2ZoomFactorChangedEventHandler, on_zoom, ctx);
     ICoreWebView2_2 *w2 = NULL;
     if (SUCCEEDED(ICoreWebView2_QueryInterface(wv, &IID_ICoreWebView2_2, (void **)&w2)) && w2) {
         LISTEN(w2, ICoreWebView2_2_add_DOMContentLoaded, CoreWebView2DOMContentLoadedEventHandler, on_dom, ctx);
@@ -1470,6 +1481,20 @@ static int track_menu(HMENU m, int x, int y) {
     free_menu_items(m);
     return c;
 }
+/* rounded corners for the menu window itself (the system gives square ones before Windows 11) */
+static BOOL CALLBACK round_menu_enum(HWND w, LPARAM l) {
+    wchar_t cls[16]; (void)l;
+    if (!GetClassNameW(w, cls, 16) || wcscmp(cls, L"#32768") || !IsWindowVisible(w) || GetPropW(w, L"antor_round")) return TRUE;
+    RECT r; GetWindowRect(w, &r);
+    int corner = S(10);
+    HRGN rg = CreateRoundRectRgn(0, 0, r.right - r.left + 1, r.bottom - r.top + 1, corner * 2, corner * 2);
+    if (rg) { SetWindowRgn(w, rg, TRUE); SetPropW(w, L"antor_round", (HANDLE)1); }
+    DWORD pref = 2;                                   /* DWMWCP_ROUND, Windows 11 */
+    DwmSetWindowAttribute(w, 33, &pref, sizeof pref);
+    return TRUE;
+}
+static void round_menus(void) { EnumThreadWindows(GetCurrentThreadId(), round_menu_enum, 0); }
+
 static LRESULT menu_measure(HWND h, MEASUREITEMSTRUCT *mi) {
     MenuItem *it = (MenuItem *)mi->itemData;
     if (!it) return FALSE;
@@ -1570,10 +1595,19 @@ static void main_menu(void) {
     HMENU m = CreatePopupMenu(), bm = CreatePopupMenu();
     AppendMenuW(bm, MF_STRING, CMD_MARK, L"Bookmark this page\tCtrl+D");
     AppendMenuW(bm, MF_STRING, CMD_MANAGE, L"Manage bookmarks\tCtrl+Shift+O");
+    if (!g_incog) {
+        AppendMenuW(bm, MF_STRING, CMD_IMPORT, L"Import from Chrome, Edge or Brave");
+        AppendMenuW(bm, MF_STRING, CMD_IMPORTFILE, L"Import from file...");
+    }
     check_item(bm, CMD_BAR, L"Show the bar on websites too\tCtrl+Shift+B", g_bar);
     if (g_markN) AppendMenuW(bm, MF_SEPARATOR, 0, NULL);
     append_marks(bm, 0, MENU_MARKS);
 
+    if (g_newVer[0]) {
+        wchar_t u[64]; swprintf(u, 64, L"Update available: %ls", g_newVer);
+        AppendMenuW(m, MF_STRING, CMD_UPDATE, u);
+        AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    }
     AppendMenuW(m, MF_STRING, CMD_NEW, L"New tab\tCtrl+T");
     AppendMenuW(m, MF_STRING, CMD_INCOGNITO, g_incog ? L"New incognito tab\tCtrl+Shift+N" : L"New incognito window\tCtrl+Shift+N");
     AppendMenuW(m, MF_STRING | (g_closedN ? 0 : MF_GRAYED), CMD_REOPEN, L"Reopen closed tab\tCtrl+Shift+T");
@@ -1588,6 +1622,14 @@ static void main_menu(void) {
     }
     AppendMenuW(m, MF_STRING, CMD_SHOT, L"Save screenshot\tCtrl+Shift+S");
     AppendMenuW(m, MF_STRING, CMD_FULL, L"Full screen\tF11");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, CMD_FIND, L"Find in page\tCtrl+F");
+    AppendMenuW(m, MF_STRING, CMD_PRINT, L"Print...\tCtrl+P");
+    {
+        int z = zoom_percent();
+        if (z != 100) { wchar_t zl[48]; swprintf(zl, 48, L"Reset zoom (%d%%)\tCtrl+0", z); AppendMenuW(m, MF_STRING, CMD_ZOOM0, zl); }
+    }
+    AppendMenuW(m, MF_STRING, CMD_DEVTOOLS, L"Developer tools\tF12");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, CMD_SETTINGS, L"Settings\tCtrl+,");
     if (!g_incog) AppendMenuW(m, MF_STRING, CMD_CLEAR, L"Clear browsing data...\tCtrl+Shift+Del");
@@ -1715,6 +1757,13 @@ static void command(int c) {
         break;
     case CMD_DOWNLOADS: open_page(L"?page=downloads"); break;
     case CMD_SHOT: take_shot(); break;
+    case CMD_DEVTOOLS: cmd_devtools(); break;
+    case CMD_FIND: cmd_find(); break;
+    case CMD_PRINT: cmd_print(); break;
+    case CMD_ZOOM0: zoom_reset(); break;
+    case CMD_IMPORT: import_bookmarks(1); break;
+    case CMD_IMPORTFILE: import_bookmarks(0); break;
+    case CMD_UPDATE: open_url(L"https://github.com/" APP_REPO L"/releases/latest", 1); break;
     case CMD_ABOUT:
         MessageBoxW(g_wnd, L"Antor " APP_VERSION L"\n\nNative C shell on the Microsoft Edge WebView2 engine.\n"
             L"Block list: StevenBlack/hosts (MIT).\nWeather: Open-Meteo.com (CC BY 4.0).",
@@ -1916,7 +1965,9 @@ static void icon(int what, float cx, float cy, UINT32 col, int on) {
         GdipDrawPolygon(G, p, s, 6);
         if (on) { LN(5.2f, 7.8f, 7.2f, 9.8f); LN(7.2f, 9.8f, 11, 5.8f); }
         break; }
-    case BT_MENU: dot(X(3), cy, 1.4f * k, col); dot(X(8), cy, 1.4f * k, col); dot(X(13), cy, 1.4f * k, col); break;
+    case BT_MENU: dot(X(3), cy, 1.4f * k, col); dot(X(8), cy, 1.4f * k, col); dot(X(13), cy, 1.4f * k, col);
+        if (g_newVer[0]) dot(X(14.5f), Y(2.5f), 2.4f * k, 0xFFFF8A3D);   /* an update is waiting */
+        break;
     case BT_THEME: {
         GpBrush *b; GdipCreateSolidFill(col, &b);
         POINTF half[10]; int n = 0;
@@ -2344,7 +2395,8 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if ((w & 0xFFF0) == SC_KEYMENU && !l) return 0;
         break;
     case WM_ACTIVATE:           /* the other window may have changed the bookmarks */
-        if (LOWORD(w) != WA_INACTIVE && marks_sync()) { layout(); refresh_lists(); }
+        if (LOWORD(w) != WA_INACTIVE) { KillTimer(h, 6); if (marks_sync()) { layout(); refresh_lists(); } }
+        else SetTimer(h, 6, 60000, NULL);          /* left alone for a minute: give memory back */
         break;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {
@@ -2377,6 +2429,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (IS_TAB(id)) close_tab(id - BT_TAB);
         else if (id >= BT_MARK0 && id - BT_MARK0 < g_markN) open_url(g_mark[id - BT_MARK0].url, 1);
         return 0; }
+    case WM_INITMENUPOPUP: SetTimer(h, 7, 10, NULL); break;
     case WM_MEASUREITEM:
         if (((MEASUREITEMSTRUCT *)l)->CtlType == ODT_MENU) return menu_measure(h, (MEASUREITEMSTRUCT *)l);
         break;
@@ -2429,6 +2482,9 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         break;
     case WM_TIMER: {
         if (w == 2) { KillTimer(h, 2); g_dlTimer = 0; refresh_downloads(); return 0; }
+        if (w == 7) { KillTimer(h, 7); round_menus(); return 0; }
+        if (w == 5) { KillTimer(h, 5); SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1); update_check(); return 0; }
+        if (w == 6) { KillTimer(h, 6); if (GetForegroundWindow() != h && !IsIconic(h) && !busy_somewhere()) trim_memory(); return 0; }
         if (w == 3) { KillTimer(h, 3); if (IsIconic(h) && !busy_somewhere()) { power_tree(1); g_eco = 1; trim_memory(); } return 0; }
         trim_tabs();
         for (int i = 0; i < g_count; i++) if (!g_tabs[i]->loading) hist_add(g_tabs[i]);
@@ -2610,6 +2666,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     ShowWindow(g_wnd, show);
     layout();
     SetTimer(g_wnd, 1, 15000, NULL);
+    if (!g_incog) { update_load(); SetTimer(g_wnd, 5, 40000, NULL); }
     if (!start_engine()) return 1;
 
     MSG msg;

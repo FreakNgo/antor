@@ -170,6 +170,7 @@ function memory() {
       seg("savermin", [[0, "Never"], [5, "5 min"], [15, "15 min"], [30, "30 min"], [60, "1 hour"]])),
     row("On startup", "What you see when the browser opens", seg("restore", [[0, "New Tab page"], [1, "My last tabs"]])),
     toggleRow("Ask where to save downloads", "Opens a Save As window for each file", "asksave"),
+    toggleRow("Check for updates", "Once a day, asks GitHub if a newer Antor exists. Only the version number is read; nothing about you is sent", "updates"),
     row("Downloads", "See, pause and open your downloads", action("Open list", () => send("open", "downloads"))))];
 }
 let memorySection = { hidden: true };
