@@ -1,6 +1,6 @@
 /* Names shared by the browser and its setup program. */
 #define APP_NAME L"Antor"
-#define APP_VERSION L"2.9.1"
+#define APP_VERSION L"2.9.2"
 #define APP_REPO L"FreakNgo/antor"
 #define APP_CLASS L"Antor"
 #define APP_CLASS_PRIVATE L"AntorIncognito"

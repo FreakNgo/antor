@@ -1484,13 +1484,20 @@ static int track_menu(HMENU m, int x, int y) {
 /* rounded corners for the menu window itself (the system gives square ones before Windows 11) */
 static BOOL CALLBACK round_menu_enum(HWND w, LPARAM l) {
     wchar_t cls[16]; (void)l;
-    if (!GetClassNameW(w, cls, 16) || wcscmp(cls, L"#32768") || !IsWindowVisible(w) || GetPropW(w, L"antor_round")) return TRUE;
+    if (!GetClassNameW(w, cls, 16) || wcscmp(cls, L"#32768") || !IsWindowVisible(w)) return TRUE;
     RECT r; GetWindowRect(w, &r);
-    int corner = S(10);
-    HRGN rg = CreateRoundRectRgn(0, 0, r.right - r.left + 1, r.bottom - r.top + 1, corner * 2, corner * 2);
-    if (rg) { SetWindowRgn(w, rg, TRUE); SetPropW(w, L"antor_round", (HANDLE)1); }
+    int cw = r.right - r.left, ch = r.bottom - r.top;
+    /* the system reuses menu windows, so remember the size we shaped and redo it when it changes */
+    HANDLE done = GetPropW(w, L"antor_round");
+    HANDLE now = (HANDLE)(INT_PTR)((cw << 16) | ch);
+    if (done == now) return TRUE;
+    int corner = S(14);
+    HRGN rg = CreateRoundRectRgn(0, 0, cw + 1, ch + 1, corner * 2, corner * 2);
+    if (rg) { SetWindowRgn(w, rg, TRUE); SetPropW(w, L"antor_round", now); }
     DWORD pref = 2;                                   /* DWMWCP_ROUND, Windows 11 */
     DwmSetWindowAttribute(w, 33, &pref, sizeof pref);
+    ULONG_PTR st = GetClassLongPtrW(w, GCL_STYLE);    /* drop the square drop-shadow */
+    if (st & 0x20000) SetClassLongPtrW(w, GCL_STYLE, st & ~(ULONG_PTR)0x20000);
     return TRUE;
 }
 static void round_menus(void) { EnumThreadWindows(GetCurrentThreadId(), round_menu_enum, 0); }
@@ -2482,7 +2489,8 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         break;
     case WM_TIMER: {
         if (w == 2) { KillTimer(h, 2); g_dlTimer = 0; refresh_downloads(); return 0; }
-        if (w == 7) { KillTimer(h, 7); round_menus(); return 0; }
+        if (w == 7) { KillTimer(h, 7); round_menus(); SetTimer(h, 8, 60, NULL); return 0; }
+        if (w == 8) { KillTimer(h, 8); round_menus(); return 0; }
         if (w == 5) { KillTimer(h, 5); SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1); update_check(); return 0; }
         if (w == 6) { KillTimer(h, 6); if (GetForegroundWindow() != h && !IsIconic(h) && !busy_somewhere()) trim_memory(); return 0; }
         if (w == 3) { KillTimer(h, 3); if (IsIconic(h) && !busy_somewhere()) { power_tree(1); g_eco = 1; trim_memory(); } return 0; }
