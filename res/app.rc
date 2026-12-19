@@ -44,8 +44,8 @@
 106 RCDATA "res/blocklist.bin"
 108 RCDATA "res/youtube.js"
 1 VERSIONINFO
-FILEVERSION 2,9,2,0
-PRODUCTVERSION 2,9,2,0
+FILEVERSION 2,9,3,0
+PRODUCTVERSION 2,9,3,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -55,9 +55,9 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Antify"
       VALUE "FileDescription", "Antor"
-      VALUE "FileVersion", "2.9.2.0"
+      VALUE "FileVersion", "2.9.3.0"
       VALUE "ProductName", "Antor"
-      VALUE "ProductVersion", "2.9.2.0"
+      VALUE "ProductVersion", "2.9.3.0"
       VALUE "OriginalFilename", "Antor.exe"
       VALUE "LegalCopyright", "Antify"
     END

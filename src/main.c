@@ -1492,7 +1492,7 @@ static BOOL CALLBACK round_menu_enum(HWND w, LPARAM l) {
     HANDLE now = (HANDLE)(INT_PTR)((cw << 16) | ch);
     if (done == now) return TRUE;
     int corner = S(14);
-    HRGN rg = CreateRoundRectRgn(0, 0, cw + 1, ch + 1, corner * 2, corner * 2);
+    HRGN rg = CreateRoundRectRgn(2, 2, cw - 1, ch - 1, corner * 2, corner * 2);
     if (rg) { SetWindowRgn(w, rg, TRUE); SetPropW(w, L"antor_round", now); }
     DWORD pref = 2;                                   /* DWMWCP_ROUND, Windows 11 */
     DwmSetWindowAttribute(w, 33, &pref, sizeof pref);
